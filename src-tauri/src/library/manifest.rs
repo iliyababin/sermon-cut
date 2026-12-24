@@ -125,6 +125,10 @@ fn sanitize(manifest: &mut Manifest) {
         if e.duration.is_some_and(|d| !d.is_finite() || d < 0.0) {
             e.duration = None;
         }
+        if e.recorded_at.is_some() && e.recorded_time().is_none() {
+            e.recorded_at = None;
+            e.recorded_from = None;
+        }
     }
 }
 

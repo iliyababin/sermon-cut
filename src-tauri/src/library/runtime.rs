@@ -748,6 +748,7 @@ impl Library {
             }
         };
         self.finish_scan(&obs).await;
+        self.fill_recorded_times().await;
 
         let since = {
             let s = app_state.lock().await;
@@ -784,6 +785,60 @@ impl Library {
             }
         }
         queued
+    }
+
+    /// Fill in `recorded_at` for the videos in the folder that have none
+    /// (see `recorded::find`), off the lock. A name that gives no time
+    /// costs an ffprobe run; at most MAX_TIME_PROBES a scan, so a library
+    /// of older entries is filled in over a few scans.
+    async fn fill_recorded_times(self: &Arc<Self>) {
+        const MAX_TIME_PROBES: usize = 5;
+        let todo: Vec<(String, String, PathBuf, i64)> = {
+            let g = self.inner();
+            let Ok(paths) = g.writable() else { return };
+            g.manifest
+                .entries
+                .iter()
+                .filter(|e| e.recorded_at.is_none() && g.present(&e.id) && !g.last.copying_ids.contains(&e.id))
+                .filter_map(|e| Some((e.id.clone(), e.fingerprint.hash.clone(), paths.original(&e.file_name).ok()?, e.fingerprint.mtime_ms)))
+                .collect()
+        };
+        if todo.is_empty() {
+            return;
+        }
+        let found = blocking(move || {
+            let mut probes = 0;
+            let mut found = Vec::new();
+            for (id, hash, path, mtime) in todo {
+                let named = path.file_name().and_then(|n| super::recorded::from_name(&n.to_string_lossy()));
+                let time = match named {
+                    Some(t) => Some((t, super::recorded::RecordedFrom::FileName)),
+                    None if probes < MAX_TIME_PROBES => {
+                        probes += 1;
+                        super::recorded::find(&path, mtime, true)
+                    }
+                    None => continue,
+                };
+                if let Some(time) = time {
+                    found.push((id, hash, time));
+                }
+            }
+            found
+        })
+        .await
+        .unwrap_or_default();
+        let mut g = self.inner();
+        let mut changed = false;
+        for (id, hash, (time, from)) in found {
+            if let Some(e) = g.manifest.get_mut(&id).filter(|e| e.fingerprint.hash == hash && e.recorded_at.is_none()) {
+                e.recorded_at = Some(time.to_rfc3339());
+                e.recorded_from = Some(from);
+                changed = true;
+            }
+        }
+        if changed {
+            g.save_logged();
+        }
     }
 
     /// Apply a scan, then delete replaced videos' old outputs outside the
@@ -1338,6 +1393,28 @@ mod tests {
     pub(super) fn seen(root: &Path, name: &str) -> FileObs {
         let fp = fsutil::fingerprint(&root.join(name)).unwrap();
         FileObs { name: name.into(), size: fp.size, mtime_ms: fp.mtime_ms, state: ObsState::Ready, hash: Some(fp.hash), duration: Some(60.0) }
+    }
+
+    #[tokio::test]
+    async fn recording_times_are_filled_in_after_a_scan() {
+        let (_t, lib, old, _dir) = processed_library();
+        let root = lib.root().unwrap();
+        std::fs::write(root.join("2026-12-22 19-31-05.mkv"), b"youth service").unwrap();
+        lib.inner().apply_scan(&[seen(&root, "a.mp4"), seen(&root, "2026-12-22 19-31-05.mkv")]);
+        lib.fill_recorded_times().await;
+        let g = lib.inner();
+        let named = g.manifest.entries.iter().find(|e| e.file_name.starts_with("2026")).unwrap();
+        assert_eq!(named.recorded_from, Some(super::super::recorded::RecordedFrom::FileName));
+        assert_eq!(named.recorded_time().unwrap().naive_local().to_string(), "2026-12-22 19:31:05");
+        // An older entry with a plain name: ffprobe finds no tag in this
+        // fake video, so the file's modification time.
+        let old = g.manifest.get(&old).unwrap();
+        assert_eq!(old.recorded_from, Some(super::super::recorded::RecordedFrom::Modified));
+        assert_eq!(old.recorded_time().unwrap().timestamp_millis(), old.fingerprint.mtime_ms);
+        // Saved, and kept by a reload.
+        let saved = manifest::load(g.paths.as_ref().unwrap()).unwrap();
+        let Loaded::Ok(saved) = saved else { panic!("library.json unreadable") };
+        assert!(saved.entries.iter().all(|e| e.recorded_at.is_some()));
     }
 
     #[tokio::test]

@@ -23,6 +23,7 @@ pub mod fsutil;
 pub mod lock;
 pub mod manifest;
 pub mod migrate;
+pub mod recorded;
 pub mod runtime;
 pub mod scan;
 
@@ -139,6 +140,13 @@ pub struct Entry {
     /// succeeds or the user asks again.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub process_attempts: u32,
+    /// When the recording was made (RFC 3339, with the computer's offset
+    /// then), for matching it to a service plan; see `recorded`. Filled in
+    /// after a scan, for entries from before it was kept too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_from: Option<recorded::RecordedFrom>,
 }
 
 /// How many times a job the app stopped in the middle of is restarted by
@@ -171,7 +179,14 @@ impl Entry {
             first_seen: chrono::Utc::now().timestamp_millis(),
             auto_queued: false,
             process_attempts: 0,
+            recorded_at: None,
+            recorded_from: None,
         }
+    }
+
+    /// `recorded_at` as an instant.
+    pub fn recorded_time(&self) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        chrono::DateTime::parse_from_rfc3339(self.recorded_at.as_deref()?).ok()
     }
 
     pub fn display_title(&self) -> String {

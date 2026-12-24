@@ -592,6 +592,72 @@ pub async fn youtube_list_playlists(
     crate::youtube::list_playlists(&access_token).await
 }
 
+// Planning Center commands
+
+/// Sign in to Planning Center in the browser. Starting another sign-in
+/// cancels this one. Returns the settings as they now are.
+#[tauri::command]
+pub async fn planning_center_sign_in(
+    state: State<'_, AppStateHandle>,
+    sign_in: State<'_, crate::planning_center::SignInSlot>,
+) -> Result<SettingsView, String> {
+    use crate::planning_center::{self, SignInFlow};
+    log::info!("Signing in to Planning Center");
+    let (slot, cancel) = sign_in.0.begin();
+    let result = planning_center::sign_in(&SignInFlow::new(cancel)).await;
+    sign_in.0.end(slot);
+    let signed_in = result.inspect_err(|e| {
+        let known = [crate::youtube::SIGN_IN_CANCELLED, crate::youtube::SIGN_IN_TIMED_OUT, crate::youtube::SIGN_IN_REPLACED, planning_center::PORT_BUSY];
+        log::warn!("Planning Center sign-in didn't finish{}", if known.contains(&e.as_str()) { format!(": {}", e) } else { String::new() })
+    })?;
+    log::info!("Signed in to Planning Center ({})", signed_in.organization_name.as_deref().unwrap_or("organization unknown"));
+    let mut s = state.lock().await;
+    let previous = s.settings.planning_center_auth.replace(signed_in.into_auth());
+    // Another church's service types mean nothing in this one.
+    let same_church = previous.and_then(|p| p.organization_id) == s.settings.planning_center_auth.as_ref().and_then(|a| a.organization_id.clone());
+    if !same_church {
+        s.settings.planning_center_service_types.clear();
+    }
+    if let Err(e) = s.save() {
+        log::error!("Failed to save the Planning Center sign-in: {}", e);
+    }
+    Ok(s.settings.view())
+}
+
+/// Sign out of Planning Center: the tokens are revoked there (an error
+/// doesn't stop the sign-out), then forgotten.
+#[tauri::command]
+pub async fn planning_center_sign_out(state: State<'_, AppStateHandle>) -> Result<SettingsView, String> {
+    let endpoints = crate::planning_center::Endpoints::pco();
+    let auth = state.lock().await.settings.planning_center_auth.clone();
+    let tokens: Vec<String> = auth.iter().flat_map(|a| [a.refresh_token.clone(), a.access_token.clone()]).flatten().collect();
+    for token in &tokens {
+        if let Err(e) = crate::planning_center::revoke(&endpoints, token).await {
+            log::warn!("Couldn't revoke a Planning Center token: {}", e);
+        }
+    }
+    let mut s = state.lock().await;
+    // Only the sign-in that was revoked (not one made meanwhile).
+    if s.settings.planning_center_auth.as_ref().map(|a| &a.refresh_token) == auth.as_ref().map(|a| &a.refresh_token) {
+        s.settings.planning_center_auth = None;
+        log::info!("Signed out of Planning Center");
+        s.save()?;
+    }
+    Ok(s.settings.view())
+}
+
+/// The church's service types, for choosing which ones recordings are
+/// matched against.
+#[tauri::command]
+pub async fn planning_center_service_types(state: State<'_, AppStateHandle>) -> Result<Vec<crate::planning_center::ServiceType>, String> {
+    let endpoints = crate::planning_center::Endpoints::pco();
+    crate::planning_center::Api::new(&endpoints, &state)
+        .service_types()
+        .await
+        .inspect_err(|e| log::warn!("Listing the Planning Center service types failed: {}", e))
+        .map_err(|e| e.user_message())
+}
+
 const STANDALONE_DIR: &str = "standalone-thumbnails";
 
 /// Working folder for the standalone Thumbnail tab, in the app's data folder

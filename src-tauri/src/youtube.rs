@@ -220,7 +220,13 @@ fn parse_callback(request_line: &str, expected_state: &str) -> Callback {
     }
 }
 
-const PAGE_DONE: &str = "<html><body style=\"font-family:-apple-system,sans-serif;text-align:center;padding:60px\"><h1>Signed in to YouTube</h1><p>You can close this window and return to Sermon Cut.</p><script>window.close();</script></body></html>";
+/// The page a finished sign-in leaves the browser on.
+pub(crate) fn done_page(title: &str) -> String {
+    format!(
+        "<html><body style=\"font-family:-apple-system,sans-serif;text-align:center;padding:60px\"><h1>{}</h1><p>You can close this window and return to Sermon Cut.</p><script>window.close();</script></body></html>",
+        title
+    )
+}
 
 fn page(title: &str, text: &str) -> String {
     format!(
@@ -291,6 +297,30 @@ pub async fn run_oauth_flow(credentials: &YouTubeCredentials, flow: &OAuthFlow) 
     log::info!("Opening the browser for sign-in; waiting on port {}", port);
     (flow.open_browser)(&auth_url)?;
 
+    let (verifier, redirect_uri) = (&verifier, &redirect_uri);
+    await_callback(&listener, &oauth_state, flow.timeout, &flow.cancel, &done_page("Signed in to YouTube"), move |code| async move {
+        exchange_code_for_tokens(credentials, &code, verifier, redirect_uri, &flow.endpoints.token).await
+    })
+    .await
+}
+
+/// The browser's half of a sign-in (YouTube's or Planning Center's): wait
+/// on `listener` for the callback carrying `oauth_state`, then `exchange`
+/// its code. The page the browser is left on says how that went. Gives up
+/// after `timeout`, or when `cancel` fires (a newer sign-in).
+pub(crate) async fn await_callback<T, F, Fut>(
+    listener: &TcpListener,
+    oauth_state: &str,
+    timeout: std::time::Duration,
+    cancel: &CancellationToken,
+    done_page: &str,
+    exchange: F,
+) -> Result<T, String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let mut exchange = Some(exchange);
     // Connections are read side by side, so an idle preconnect can't hold
     // up the real callback.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<(tokio::net::TcpStream, String)>(16);
@@ -306,7 +336,7 @@ pub async fn run_oauth_flow(credentials: &YouTubeCredentials, flow: &OAuthFlow) 
                         }
                     });
                 }
-                Some((mut stream, line)) = rx.recv() => match parse_callback(&line, &oauth_state) {
+                Some((mut stream, line)) = rx.recv() => match parse_callback(&line, oauth_state) {
                     Callback::Other => respond(&mut stream, "404 Not Found", "").await,
                     Callback::Denied(error) => {
                         log::warn!("Sign-in ended in the browser: {}", error);
@@ -314,10 +344,11 @@ pub async fn run_oauth_flow(credentials: &YouTubeCredentials, flow: &OAuthFlow) 
                         return Err(SIGN_IN_CANCELLED.to_string());
                     }
                     Callback::Code(code) => {
+                        let Some(exchange) = exchange.take() else { continue };
                         // Exchange first, so the page tells the truth.
-                        let result = exchange_code_for_tokens(credentials, &code, &verifier, &redirect_uri, &flow.endpoints.token).await;
+                        let result = exchange(code).await;
                         match &result {
-                            Ok(_) => respond(&mut stream, "200 OK", PAGE_DONE).await,
+                            Ok(_) => respond(&mut stream, "200 OK", done_page).await,
                             Err(e) => respond(&mut stream, "200 OK", &page("Sign-in failed", e)).await,
                         }
                         return result;
@@ -329,20 +360,20 @@ pub async fn run_oauth_flow(credentials: &YouTubeCredentials, flow: &OAuthFlow) 
 
     tokio::select! {
         r = accept_loop => r,
-        _ = tokio::time::sleep(flow.timeout) => Err(SIGN_IN_TIMED_OUT.to_string()),
-        _ = flow.cancel.cancelled() => Err(SIGN_IN_REPLACED.to_string()),
+        _ = tokio::time::sleep(timeout) => Err(SIGN_IN_TIMED_OUT.to_string()),
+        _ = cancel.cancelled() => Err(SIGN_IN_REPLACED.to_string()),
     }
 }
 
 /// A PKCE code verifier: 64 random URL-safe characters (RFC 7636 §4.1).
-fn pkce_verifier() -> String {
+pub(crate) fn pkce_verifier() -> String {
     use base64::Engine;
     let bytes: Vec<u8> = (0..3).flat_map(|_| uuid::Uuid::new_v4().into_bytes()).collect();
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes[..48])
 }
 
 /// The S256 challenge for a verifier: base64url(SHA-256(verifier)).
-fn pkce_challenge(verifier: &str) -> String {
+pub(crate) fn pkce_challenge(verifier: &str) -> String {
     use base64::Engine;
     use sha2::Digest;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()))

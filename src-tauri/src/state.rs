@@ -73,6 +73,10 @@ pub struct TranscriptionResult {
     pub suggested_title: Option<String>,
     pub suggested_description: Option<String>,
     pub suggested_chapters: Option<Vec<Chapter>>,
+    /// The speaker's name, as the AI read it (from the service plan when
+    /// there was one). Older servers don't send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_preacher: Option<String>,
     /// Why the AI couldn't find the sermon (the transcript is fine); the
     /// whole video is used, and the review screen asks for the start and end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +117,46 @@ impl std::fmt::Debug for YouTubeAuth {
     }
 }
 
+/// The Planning Center sign-in. Like the YouTube one, only the refresh
+/// token is saved; the access token lasts two hours and is renewed on
+/// start. PCO rotates refresh tokens, so every renewal saves the new one.
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct PlanningCenterAuth {
+    pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
+    pub expires_at: Option<i64>,
+    /// The account: the church's organization, and who signed in.
+    pub organization_id: Option<String>,
+    pub organization_name: Option<String>,
+    pub user_name: Option<String>,
+    /// Planning Center refused the refresh token (it expired after 90 days
+    /// unused, or was revoked): signed in no more, but the names stay so
+    /// Settings can say whose sign-in expired.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
+}
+
+impl PlanningCenterAuth {
+    pub fn signed_in(&self) -> bool {
+        !self.expired && (self.access_token.is_some() || self.refresh_token.is_some())
+    }
+}
+
+impl std::fmt::Debug for PlanningCenterAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::logging::hidden;
+        f.debug_struct("PlanningCenterAuth")
+            .field("access_token", &hidden(&self.access_token))
+            .field("refresh_token", &hidden(&self.refresh_token))
+            .field("expires_at", &self.expires_at)
+            .field("organization_id", &self.organization_id)
+            .field("organization_name", &self.organization_name)
+            .field("user_name", &self.user_name)
+            .field("expired", &self.expired)
+            .finish()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub download_quality: String,
@@ -144,6 +188,20 @@ pub struct Settings {
     /// auto_process on, cleared by turning it off.
     #[serde(default)]
     pub auto_process_since: Option<i64>,
+    /// Upload a newly processed recording by itself when everything it
+    /// needs is there (see `library::runtime::auto_upload_blocker`).
+    #[serde(default = "default_true")]
+    pub auto_upload: bool,
+    #[serde(default)]
+    pub planning_center_auth: Option<PlanningCenterAuth>,
+    /// The Planning Center service types recordings are matched against,
+    /// by id; empty means all of them.
+    #[serde(default)]
+    pub planning_center_service_types: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl std::fmt::Debug for Settings {
@@ -160,13 +218,24 @@ impl std::fmt::Debug for Settings {
             .field("recent_preachers", &self.recent_preachers)
             .field("auto_process", &self.auto_process)
             .field("auto_process_since", &self.auto_process_since)
+            .field("auto_upload", &self.auto_upload)
+            .field("planning_center_auth", &self.planning_center_auth)
+            .field("planning_center_service_types", &self.planning_center_service_types)
             .finish()
     }
 }
 
 /// Settings whose values may go in the log (as saved in state.json).
-const LOGGED_SETTINGS: [&str; 6] =
-    ["download_quality", "auto_process", "upload_privacy", "output_folder", "logo_path", "youtube_playlist_id"];
+const LOGGED_SETTINGS: [&str; 8] = [
+    "download_quality",
+    "auto_process",
+    "auto_upload",
+    "upload_privacy",
+    "output_folder",
+    "logo_path",
+    "youtube_playlist_id",
+    "planning_center_service_types",
+];
 
 /// How many speakers `recent_preachers` keeps.
 pub const MAX_RECENT_PREACHERS: usize = 10;
@@ -215,6 +284,12 @@ pub struct SettingsView {
     pub youtube_channel_name: Option<String>,
     pub recent_preachers: Vec<String>,
     pub auto_process: bool,
+    pub auto_upload: bool,
+    /// "signed_out", "signed_in" or "expired" (see `PlanningCenterAuth::expired`).
+    pub planning_center_status: &'static str,
+    pub planning_center_organization: Option<String>,
+    pub planning_center_user: Option<String>,
+    pub planning_center_service_types: Vec<String>,
 }
 
 impl std::fmt::Debug for SettingsView {
@@ -231,6 +306,11 @@ impl std::fmt::Debug for SettingsView {
             .field("youtube_channel_name", &self.youtube_channel_name)
             .field("recent_preachers", &self.recent_preachers)
             .field("auto_process", &self.auto_process)
+            .field("auto_upload", &self.auto_upload)
+            .field("planning_center_status", &self.planning_center_status)
+            .field("planning_center_organization", &self.planning_center_organization)
+            .field("planning_center_user", &self.planning_center_user)
+            .field("planning_center_service_types", &self.planning_center_service_types)
             .finish()
     }
 }
@@ -256,6 +336,10 @@ pub struct SettingsPatch {
     pub youtube_playlist_id: Option<String>,
     #[serde(default)]
     pub auto_process: Option<bool>,
+    #[serde(default)]
+    pub auto_upload: Option<bool>,
+    #[serde(default)]
+    pub planning_center_service_types: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for SettingsPatch {
@@ -268,6 +352,8 @@ impl std::fmt::Debug for SettingsPatch {
             .field("logo_path", &self.logo_path)
             .field("youtube_playlist_id", &self.youtube_playlist_id)
             .field("auto_process", &self.auto_process)
+            .field("auto_upload", &self.auto_upload)
+            .field("planning_center_service_types", &self.planning_center_service_types)
             .finish()
     }
 }
@@ -291,6 +377,8 @@ impl SettingsPatch {
             logo_path: _,
             youtube_playlist_id: _,
             auto_process: _,
+            auto_upload: _,
+            planning_center_service_types: _,
         } = self;
         let mut left = false;
         macro_rules! fields {
@@ -306,7 +394,17 @@ impl SettingsPatch {
                 }
             )*};
         }
-        fields!(download_quality, library_folder, modal_api_url, modal_api_key, logo_path, youtube_playlist_id, auto_process);
+        fields!(
+            download_quality,
+            library_folder,
+            modal_api_url,
+            modal_api_key,
+            logo_path,
+            youtube_playlist_id,
+            auto_process,
+            auto_upload,
+            planning_center_service_types
+        );
         left
     }
 }
@@ -348,6 +446,9 @@ impl Default for Settings {
             recent_preachers: Vec::new(),
             auto_process: false,
             auto_process_since: None,
+            auto_upload: true,
+            planning_center_auth: None,
+            planning_center_service_types: Vec::new(),
         }
     }
 }
@@ -367,6 +468,15 @@ impl Settings {
             youtube_channel_name: auth.and_then(|a| a.channel_name.clone()),
             recent_preachers: self.recent_preachers.clone(),
             auto_process: self.auto_process,
+            auto_upload: self.auto_upload,
+            planning_center_status: match &self.planning_center_auth {
+                Some(a) if a.signed_in() => "signed_in",
+                Some(a) if a.expired => "expired",
+                _ => "signed_out",
+            },
+            planning_center_organization: self.planning_center_auth.as_ref().and_then(|a| a.organization_name.clone()),
+            planning_center_user: self.planning_center_auth.as_ref().and_then(|a| a.user_name.clone()),
+            planning_center_service_types: self.planning_center_service_types.clone(),
         }
     }
 
@@ -401,6 +511,18 @@ impl Settings {
                 self.auto_process_since = None;
             }
             self.auto_process = on;
+        }
+        if let Some(on) = patch.auto_upload {
+            self.auto_upload = on;
+        }
+        if let Some(ids) = &patch.planning_center_service_types {
+            // Ids are PCO's numbers; anything else is dropped.
+            let mut seen = std::collections::HashSet::new();
+            self.planning_center_service_types = ids
+                .iter()
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()) && seen.insert(id.clone()))
+                .collect();
         }
     }
 
@@ -625,6 +747,9 @@ impl AppState {
         if let Some(ref mut auth) = settings_to_save.youtube_auth {
             auth.access_token = None;
         }
+        if let Some(ref mut auth) = settings_to_save.planning_center_auth {
+            auth.access_token = None;
+        }
 
         let persisted = PersistedState {
             settings: Some(settings_to_save),
@@ -781,7 +906,7 @@ mod tests {
 
     #[test]
     fn patch_rejects_server_owned_fields() {
-        for field in ["youtube_auth", "upload_privacy", "recent_preachers", "auto_process_since"] {
+        for field in ["youtube_auth", "upload_privacy", "recent_preachers", "auto_process_since", "planning_center_auth"] {
             let json = serde_json::json!({ field: null });
             assert!(serde_json::from_value::<SettingsPatch>(json).is_err(), "{field}");
         }
@@ -971,6 +1096,49 @@ mod tests {
         assert_eq!(back.library_folder, "/Volumes/Media/Sermons");
         let patch: SettingsPatch = serde_json::from_value(serde_json::json!({"output_folder": "/x"})).unwrap();
         assert_eq!(patch.library_folder.as_deref(), Some("/x"));
+    }
+
+    #[test]
+    fn auto_upload_is_on_unless_turned_off() {
+        assert!(Settings::default().auto_upload);
+        let old: Settings = serde_json::from_value(serde_json::json!({
+            "download_quality": "best", "output_folder": "", "modal_api_url": "x", "modal_api_key": null,
+        }))
+        .unwrap();
+        assert!(old.auto_upload && old.planning_center_service_types.is_empty() && old.planning_center_auth.is_none());
+        let mut s = old;
+        s.apply(&serde_json::from_value(serde_json::json!({ "auto_upload": false })).unwrap());
+        assert!(!s.auto_upload && !s.view().auto_upload);
+    }
+
+    #[test]
+    fn service_types_are_kept_as_unique_ids() {
+        let mut s = Settings::default();
+        s.apply(&serde_json::from_value(serde_json::json!({ "planning_center_service_types": ["11", " 12 ", "11", "", "../x", "1".repeat(30)] })).unwrap());
+        assert_eq!(s.planning_center_service_types, vec!["11", "12"]);
+        s.apply(&serde_json::from_value(serde_json::json!({ "planning_center_service_types": [] })).unwrap());
+        assert!(s.planning_center_service_types.is_empty());
+    }
+
+    #[test]
+    fn the_planning_center_sign_in_is_hidden_and_never_saved_with_its_access_token() {
+        let mut state = AppState::for_test();
+        state.settings.planning_center_auth = Some(PlanningCenterAuth {
+            access_token: Some("pco-hidden-access".into()),
+            refresh_token: Some("pco-hidden-refresh".into()),
+            organization_name: Some("Test Church".into()),
+            ..Default::default()
+        });
+        for shown in [format!("{:?}", state.settings), serde_json::to_string(&state.settings.view()).unwrap()] {
+            assert!(!shown.contains("pco-hidden"), "{shown}");
+            assert!(shown.contains("Test Church"), "{shown}");
+        }
+        let view = state.settings.view();
+        assert_eq!(view.planning_center_status, "signed_in");
+        state.save().unwrap();
+        let text = std::fs::read_to_string(state.file.as_ref().unwrap()).unwrap();
+        assert!(text.contains("pco-hidden-refresh") && !text.contains("pco-hidden-access"));
+        assert_eq!(Settings::default().view().planning_center_status, "signed_out");
     }
 
     #[test]

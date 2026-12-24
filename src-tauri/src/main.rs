@@ -6,6 +6,7 @@ mod ffmpeg;
 mod library;
 mod logging;
 mod modal;
+mod planning_center;
 mod notify;
 mod state;
 #[cfg(all(feature = "test-hooks", debug_assertions))]
@@ -160,6 +161,12 @@ fn main() {
                     app.set_menu(menu)?;
                 }
                 tauri::async_runtime::spawn(tools::update_ytdlp_if_stale());
+                // Stay signed in to Planning Center: its refresh token lasts
+                // 90 days from the last renewal.
+                tauri::async_runtime::spawn({
+                    let app_state = app_state.clone();
+                    async move { planning_center::refresh_on_start(&app_state, &planning_center::Endpoints::pco()).await }
+                });
                 #[cfg(all(feature = "test-hooks", debug_assertions))]
                 test_hooks::spawn(handle.clone(), library.clone(), app_state.clone());
                 tauri::async_runtime::spawn({
@@ -261,6 +268,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .manage(app_state)
         .manage(youtube::SignInSlot::default())
+        .manage(planning_center::SignInSlot::default())
         .manage(library.clone())
         .invoke_handler(tauri::generate_handler![
             commands::get_video_info,
@@ -277,6 +285,9 @@ fn main() {
             commands::youtube_sign_in,
             commands::youtube_sign_out,
             commands::youtube_list_playlists,
+            commands::planning_center_sign_in,
+            commands::planning_center_sign_out,
+            commands::planning_center_service_types,
             library::commands::get_library,
             library::commands::rescan_library,
             library::commands::get_storage,

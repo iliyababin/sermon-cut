@@ -30,6 +30,9 @@ struct SermonAnalysis {
     title: Option<String>,
     description: Option<String>,
     chapters: Option<Vec<ModalChapter>>,
+    /// The speaker's name (servers from before the service plan don't send it).
+    #[serde(default)]
+    preacher: Option<String>,
     /// Why no sermon was found (then sermon_start is null).
     #[serde(default)]
     reason: Option<String>,
@@ -45,7 +48,16 @@ struct ModalChapter {
 #[derive(Serialize)]
 struct TranscribeRequest {
     audio_base64: String,
+    /// The church's service plan for this recording (see
+    /// `planning_center::PlanMatch::context`), so the AI can tell which
+    /// talk is the main sermon and who gave it. Left out when there's none;
+    /// older servers ignore it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_context: Option<String>,
 }
+
+/// The most of a plan's context that is sent (the server caps it too).
+pub const MAX_PLAN_CONTEXT: usize = 4096;
 
 /// How long to wait before each retry of a request that never reached the
 /// server.
@@ -92,6 +104,7 @@ pub async fn transcribe_audio(
     audio_path: &str,
     api_url: &str,
     api_key: Option<&str>,
+    plan_context: Option<&str>,
 ) -> Result<TranscriptionResult, String> {
     // Check file size before reading (reject files > 200MB)
     let metadata = tokio::fs::metadata(audio_path)
@@ -115,7 +128,10 @@ pub async fn transcribe_audio(
         .map_err(|e| format!("Failed to read audio file: {}", e))?;
 
     // Encode as base64, as JSON once for every attempt.
-    let body = serde_json::to_vec(&TranscribeRequest { audio_base64: STANDARD.encode(&buffer) })
+    let plan_context = plan_context
+        .map(|c| crate::planning_center::truncate_bytes(c.trim(), MAX_PLAN_CONTEXT).to_string())
+        .filter(|c| !c.is_empty());
+    let body = serde_json::to_vec(&TranscribeRequest { audio_base64: STANDARD.encode(&buffer), plan_context })
         .map_err(|e| format!("Failed to build request: {}", e))?;
 
     // Redirects are followed by hand (see `transcribe_with`), never by
@@ -366,11 +382,17 @@ fn parse_response(bytes: &[u8]) -> Result<TranscriptionResult, String> {
 
     let mut analysis_error = None;
     let mut no_sermon_reason = None;
+    let mut suggested_preacher = None;
     let (sermon_start, sermon_end, suggested_title, suggested_description, suggested_chapters) =
         if let Some(analysis) = modal_response.sermon_analysis {
             if analysis.sermon_start.is_none() {
                 no_sermon_reason = analysis.reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
             }
+            // "null" or "Unknown" from a model that was told to say null.
+            suggested_preacher = analysis
+                .preacher
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty() && !["null", "none", "unknown"].contains(&p.to_lowercase().as_str()));
             (
                 analysis.sermon_start,
                 analysis.sermon_end,
@@ -404,6 +426,7 @@ fn parse_response(bytes: &[u8]) -> Result<TranscriptionResult, String> {
         suggested_title,
         suggested_description,
         suggested_chapters,
+        suggested_preacher,
         analysis_error,
         no_sermon_reason,
     })
@@ -484,6 +507,33 @@ pub(crate) mod tests {
         }).unwrap())
         .unwrap();
         assert_eq!(saved.no_sermon_reason.as_deref(), Some("why"));
+    }
+
+    #[test]
+    fn the_speaker_is_read_and_placeholders_are_not_names() {
+        let with = |preacher: &str| {
+            let body = format!(
+                r#"{{"segments":[],"text":"","sermon_analysis":{{"sermon_start":60,"sermon_end":1800,"title":"Hope","description":null,"chapters":null,"preacher":{}}}}}"#,
+                preacher
+            );
+            parse_response(body.as_bytes()).unwrap().suggested_preacher
+        };
+        assert_eq!(with(r#"" Pastor Ann Lee ""#).as_deref(), Some("Pastor Ann Lee"));
+        for nothing in ["null", r#""""#, r#""null""#, r#""Unknown""#] {
+            assert_eq!(with(nothing), None, "{nothing}");
+        }
+        // Older servers leave it out.
+        let r = parse_response(br#"{"segments":[],"text":"","sermon_analysis":{"sermon_start":1,"sermon_end":2,"title":null,"description":null,"chapters":null}}"#).unwrap();
+        assert_eq!(r.suggested_preacher, None);
+    }
+
+    #[test]
+    fn the_plan_goes_with_the_audio_only_when_there_is_one() {
+        let request = |plan_context: Option<&str>| {
+            serde_json::to_value(TranscribeRequest { audio_base64: "QQ==".into(), plan_context: plan_context.map(String::from) }).unwrap()
+        };
+        assert_eq!(request(None), serde_json::json!({ "audio_base64": "QQ==" }));
+        assert_eq!(request(Some("Main Sermon: A. Speaker"))["plan_context"], "Main Sermon: A. Speaker");
     }
 
     #[test]

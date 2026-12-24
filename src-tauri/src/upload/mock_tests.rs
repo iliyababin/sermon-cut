@@ -777,7 +777,7 @@ async fn nothing_secret_reaches_the_log() {
     let mut settings = crate::state::Settings::default();
     settings.modal_api_key = Some(MODAL_KEY.into());
     crate::logging::register_settings(&settings);
-    let transcript = crate::modal::transcribe_audio(&audio.to_string_lossy(), &modal_url, Some(MODAL_KEY)).await.unwrap();
+    let transcript = crate::modal::transcribe_audio(&audio.to_string_lossy(), &modal_url, Some(MODAL_KEY), None).await.unwrap();
     assert_eq!(transcript.full_text, "Hi");
 
     let lines = crate::logging::capture::lines();

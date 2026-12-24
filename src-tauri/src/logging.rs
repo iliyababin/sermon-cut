@@ -200,12 +200,18 @@ pub fn register_secret(secret: &str) {
     }
 }
 
-/// The secrets in the settings: the Modal key and the YouTube tokens.
+/// The secrets in the settings: the Modal key and the YouTube and
+/// Planning Center tokens.
 pub fn register_settings(settings: &crate::state::Settings) {
     if let Some(key) = &settings.modal_api_key {
         register_secret(key);
     }
     if let Some(auth) = &settings.youtube_auth {
+        for token in [&auth.access_token, &auth.refresh_token].into_iter().flatten() {
+            register_secret(token);
+        }
+    }
+    if let Some(auth) = &settings.planning_center_auth {
         for token in [&auth.access_token, &auth.refresh_token].into_iter().flatten() {
             register_secret(token);
         }
@@ -216,13 +222,13 @@ pub fn register_settings(settings: &crate::state::Settings) {
 /// error, an auth code in a URL).
 static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     [
-        (r#""(access_token|refresh_token|id_token|client_secret|code)"\s*:\s*"[^"]*""#, r#""$1":"<redacted>""#),
+        (r#""(access_token|refresh_token|id_token|client_secret|code|code_verifier)"\s*:\s*"[^"]*""#, r#""$1":"<redacted>""#),
         (r#"(?i)\bBearer\s+[^\s"',;]+"#, "Bearer <redacted>"),
         (r"ya29\.[0-9A-Za-z_\-.]+", REDACTED),
         (r"\b1//[0-9A-Za-z_\-]{8,}", REDACTED),
         (r"\b4/0[0-9A-Za-z_\-]{8,}", REDACTED),
         (r"GOCSPX-[0-9A-Za-z_\-]+", REDACTED),
-        (r#"\b(upload_id|code)=[^&\s"'<>]+"#, "${1}=<redacted>"),
+        (r#"\b(upload_id|code|code_verifier)=[^&\s"'<>]+"#, "${1}=<redacted>"),
         (r#"\b((?:[A-Za-z]+_)?(?:key|token))=[^&\s"'<>]+"#, "${1}=<redacted>"),
     ]
     .into_iter()

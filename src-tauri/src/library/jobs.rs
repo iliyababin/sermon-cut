@@ -356,7 +356,7 @@ impl Library {
                 // it has been going.
                 let started = std::time::Instant::now();
                 let audio_path = path_string(&audio);
-                let transcribe = crate::modal::transcribe_audio(&audio_path, &api_url, api_key.as_deref());
+                let transcribe = crate::modal::transcribe_audio(&audio_path, &api_url, api_key.as_deref(), None);
                 tokio::pin!(transcribe);
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
                 let result = loop {

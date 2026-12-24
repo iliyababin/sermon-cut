@@ -12,10 +12,11 @@ this file in the same commit and say why.
    takes only that one, so a scan or migration can't starve it.
 2. Never hold a std mutex (`inner`, per-video) across `.await`.
 3. Never wait on a guard, a join handle or a channel while holding any lock.
-   The token-refresh lock (`commands::REFRESH`, tokio) is the exception
-   that proves the rule: it is held across the refresh request on purpose
-   (single flight), taken before AppState's lock and never while holding
-   any other lock.
+   The token-refresh locks (`commands::REFRESH` for YouTube,
+   `planning_center::REFRESH`, both tokio) are the exception that proves
+   the rule: each is held across its refresh request on purpose (single
+   flight), taken before AppState's lock and never while holding any
+   other lock.
 
 ## Library state
 
@@ -68,22 +69,33 @@ this file in the same commit and say why.
 ## Sign-in
 
 - A refreshed token is written back only if the account (channel and
-  refresh token) is still the one it was fetched for.
+  refresh token; for Planning Center, organization and refresh token) is
+  still the one it was fetched for.
+- Planning Center rotates refresh tokens: every renewal saves the new
+  one. A refused one (`invalid_grant`) marks the sign-in expired rather
+  than dropping it, and nothing asks Planning Center again until the user
+  signs in again.
+- Planning Center's sign-in listens on its one registered port (47819);
+  a busy port is a friendly error, never another port.
 
 ## Errors and safety
 
 10. Every error shown to the user goes through the friendly-message helpers
-    (`UploadError::user_message`, `errorMessage` on the frontend).
+    (`UploadError::user_message`, `PcoError::user_message`, `errorMessage`
+    on the frontend).
 11. Paths from the webview go through `fsutil::resolve_within` / `check_path`;
     use the path it returns, not the original string.
 12. External tools get `--` before user-supplied arguments, and yt-dlp also
     gets `--ignore-config`.
-13. Tests never contact YouTube or Modal; they use localhost mocks.
+13. Tests never contact YouTube, Modal or Planning Center; they use
+    localhost mocks (`planning_center::Endpoints` points them there).
 
 ## Logs
 
-14. Never log secrets (tokens, keys, auth codes, upload session URIs) or
-    HTTP response bodies, transcripts or audio: log a status, a size, a
+14. Never log secrets (YouTube and Planning Center tokens, keys, auth
+    codes, PKCE verifiers, upload session URIs) or HTTP response bodies,
+    transcripts, audio or a service plan's text (`PlanMatch::context`:
+    log its plan id, service type and start time): log a status, a size, a
     reason code (`UploadError::log_text`). Types that hold secrets
     implement `Debug` by hand and hide them (`logging::Hidden`). The
     redactor in `logging.rs` masks what slips through; it's a backstop,

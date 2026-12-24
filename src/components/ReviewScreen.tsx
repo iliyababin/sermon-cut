@@ -16,7 +16,10 @@ import { renderKey } from "./review/renderKey";
 import { useRenderSync } from "@/hooks/useRenderSync";
 import { useReviewAutosave } from "@/hooks/useReviewAutosave";
 import { useUpload } from "@/hooks/useUpload";
-import { buildYoutubeDescription, youtubeChapters, youtubeTitle } from "@/lib/youtube";
+import { useAutoUploads } from "@/hooks/useAutoUpload";
+import { AutoUploadNotice } from "./AutoUploadNotice";
+import { buildYoutubeDescription, SOCIAL_LINKS, youtubeChapters, youtubeTitle } from "@/lib/youtube";
+import { initialMetadata, initialPreacher, PREACHER_NOTES, type PreacherSource } from "./review/prefill";
 import { canStartUpload, reviewShortcut } from "./review/reviewMachine";
 import { ask } from "@tauri-apps/plugin-dialog";
 import type {
@@ -25,8 +28,10 @@ import type {
   Chapter,
   ThumbnailOption,
   PlaylistInfo,
+  PlanMatch,
   UploadPrivacy,
 } from "@/lib/types";
+import { open as openUrl } from "@tauri-apps/plugin-shell";
 import { LocalImage } from "./LocalImage";
 import { ThumbnailEditor } from "./ThumbnailEditor";
 import { ReviewHeader } from "./review/ReviewHeader";
@@ -39,12 +44,6 @@ import {
 import {
   FolderOpen,
 } from "lucide-react";
-
-const SOCIAL_LINKS = [
-  "Website: https://www.sccyouth.com",
-  "Instagram: https://www.instagram.com/youthscc",
-  "Facebook: https://www.facebook.com/YouthSCCMinistry/",
-].join("\n");
 
 interface ReviewScreenProps {
   video: VideoDetail;
@@ -59,21 +58,25 @@ function fileName(path: string): string {
 }
 
 export function ReviewScreen({ video, onBack, active = true }: ReviewScreenProps) {
-  // Metadata editing: saved edits first, then the AI's suggestions
-  const [title, setTitle] = useState(
-    video.review.title ?? video.transcription?.suggested_title ?? video.title
-  );
-  const [description, setDescription] = useState(
-    video.review.description ?? video.transcription?.suggested_description ?? ""
-  );
+  // Metadata editing: saved edits first, then the AI's suggestions (see
+  // initialMetadata).
+  const [initial] = useState(() => initialMetadata(video, []));
+  const [title, setTitle] = useState(initial.title);
+  const [description, setDescription] = useState(initial.description);
   const chapters: Chapter[] = useMemo(() => video.transcription?.suggested_chapters || [], [video]);
-  const [preacher, setPreacher] = useState(video.review.preacher ?? "");
+  const [preacher, setPreacher] = useState(initial.preacher);
   // Speakers named before, offered as suggestions; a video with no speaker
-  // saved yet starts with the most recent one.
+  // saved or suggested starts with the most recent one.
   const [recentPreachers, setRecentPreachers] = useState<string[]>([]);
   const preacherTouched = useRef(false);
-  // The speaker was filled in from the last video, not by the user.
-  const [preacherPrefilled, setPreacherPrefilled] = useState(false);
+  // Where a speaker the user didn't type came from (the plan, the AI, the
+  // last video), for the note under the field.
+  const [preacherSource, setPreacherSource] = useState<PreacherSource>(initial.preacherSource);
+  // A countdown to upload this video by itself stops once it's edited here.
+  const autoUpload = useAutoUploads();
+  const edited = () => {
+    if (autoUpload.pending(video.id)) autoUpload.cancel(video.id);
+  };
 
   // Trim boundaries: where the trimmed video really starts and ends in the
   // original, which chapters and captions are timed from. The trim panel
@@ -204,9 +207,10 @@ export function ReviewScreen({ video, onBack, active = true }: ReviewScreenProps
         setLogo(s.logo_path ?? null);
         const recent = s.recent_preachers ?? [];
         setRecentPreachers(recent);
-        if (video.review.preacher == null && !preacherTouched.current && recent[0]) {
-          setPreacher(recent[0]);
-          setPreacherPrefilled(true);
+        const prefill = initialPreacher(video, recent);
+        if (prefill.source === "recent" && !preacherTouched.current) {
+          setPreacher(prefill.preacher);
+          setPreacherSource("recent");
         }
         if (choicesTouched.current) return;
         setPrivacy(s.upload_privacy);
@@ -386,6 +390,8 @@ export function ReviewScreen({ video, onBack, active = true }: ReviewScreenProps
         handleCancelUpload={handleCancelUpload}
       />
 
+      <AutoUploadNotice videoId={video.id} className="mx-6 mt-4" />
+
       <ReviewBanners
         video={video}
         phase={phase}
@@ -456,13 +462,18 @@ export function ReviewScreen({ video, onBack, active = true }: ReviewScreenProps
                 </span>
               </div>
 
+              {video.plan && <PlanLine plan={video.plan} />}
+
               <div>
                 <label htmlFor="review-title" className="block text-sm font-medium mb-1">Title</label>
                 <input
                   id="review-title"
                   type="text"
                   value={title}
-                  onChange={(e) => setTitle(e.target.value)}
+                  onChange={(e) => {
+                    edited();
+                    setTitle(e.target.value);
+                  }}
                   className="w-full px-3 py-2 border border-input rounded-lg focus:outline-hidden focus:ring-2 focus:ring-ring"
                 />
               </div>
@@ -478,8 +489,9 @@ export function ReviewScreen({ video, onBack, active = true }: ReviewScreenProps
                   value={preacher}
                   list="recent-preachers"
                   onChange={(e) => {
+                    edited();
                     preacherTouched.current = true;
-                    setPreacherPrefilled(false);
+                    setPreacherSource("saved");
                     setPreacher(e.target.value);
                   }}
                   placeholder="Enter speaker name"
@@ -487,8 +499,8 @@ export function ReviewScreen({ video, onBack, active = true }: ReviewScreenProps
                     !preacher.trim() ? "border-red-300" : "border-input"
                   }`}
                 />
-                {preacherPrefilled && (
-                  <p className="mt-1 text-xs text-muted-foreground">(from last time — change if needed)</p>
+                {PREACHER_NOTES[preacherSource] && (
+                  <p className="mt-1 text-xs text-muted-foreground">{PREACHER_NOTES[preacherSource]}</p>
                 )}
                 <datalist id="recent-preachers">
                   {recentPreachers.map((name) => (
@@ -519,7 +531,10 @@ export function ReviewScreen({ video, onBack, active = true }: ReviewScreenProps
                 <textarea
                   id="review-description"
                   value={description}
-                  onChange={(e) => setDescription(e.target.value)}
+                  onChange={(e) => {
+                    edited();
+                    setDescription(e.target.value);
+                  }}
                   rows={4}
                   className="w-full px-3 py-2 border border-input rounded-lg focus:outline-hidden focus:ring-2 focus:ring-ring resize-none"
                 />
@@ -604,6 +619,28 @@ export function ReviewScreen({ video, onBack, active = true }: ReviewScreenProps
   );
 }
 
+
+/** "Matched: Youth Service, Dec 22 (open in Planning Center)". */
+function PlanLine({ plan }: { plan: PlanMatch }) {
+  const date = new Date(plan.starts_at);
+  const day = Number.isNaN(date.getTime()) ? "" : `, ${date.toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
+  return (
+    <div className="text-xs text-muted-foreground">
+      <p>
+        Matched: {plan.service_type}
+        {day} (
+        <button type="button" onClick={() => void openUrl(plan.plan_url)} className="text-primary hover:underline">
+          open in Planning Center
+        </button>
+        )
+      </p>
+      <details className="mt-1">
+        <summary className="cursor-pointer">What the AI was told</summary>
+        <pre className="mt-1 p-2 bg-muted rounded-lg whitespace-pre-wrap font-sans max-h-40 overflow-y-auto">{plan.context}</pre>
+      </details>
+    </div>
+  );
+}
 
 /** A text field, select or other element that takes typing. */
 function isEditable(target: EventTarget | null): boolean {

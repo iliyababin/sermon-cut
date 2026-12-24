@@ -12,6 +12,7 @@ import { getVideo, errorMessage } from "./lib/tauri";
 import type { LibraryVideo, VideoDetail } from "./lib/types";
 import { Download, Film, Settings as SettingsIcon, Clapperboard, ArrowUpCircle, Image } from "lucide-react";
 import { UpdaterContext, useUpdaterState } from "./hooks/useUpdater";
+import { AutoUploadContext, useAutoUploadRunner } from "./hooks/useAutoUpload";
 
 type View = "library" | "download" | "review" | "settings" | "thumbnail";
 
@@ -22,6 +23,8 @@ export default function App() {
   const [reviewKey, setReviewKey] = useState(0);
   const [appVersion, setAppVersion] = useState("");
   const updater = useUpdaterState();
+  // New recordings that upload by themselves (while the app is open).
+  const autoUploads = useAutoUploadRunner();
   // Leaving was held up because the edits couldn't be saved.
   const [leaveBlocked, setLeaveBlocked] = useState<{ message: string; leave: () => void } | null>(null);
   const viewRef = useRef(currentView);
@@ -91,6 +94,7 @@ export default function App() {
 
   return (
     <UpdaterContext.Provider value={updater}>
+    <AutoUploadContext.Provider value={autoUploads}>
     <div className="flex h-screen bg-background">
       {/* Sidebar */}
       <aside className="w-64 border-r border-border bg-card flex flex-col">
@@ -180,6 +184,7 @@ export default function App() {
         </div>
       </main>
     </div>
+    </AutoUploadContext.Provider>
     </UpdaterContext.Provider>
   );
 }

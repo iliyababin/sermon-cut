@@ -1,6 +1,13 @@
 import type { Chapter } from "./types";
 import { formatTimeDisplay } from "./clips";
 
+/** The church's links, at the end of every description. */
+export const SOCIAL_LINKS = [
+  "Website: https://www.sccyouth.com",
+  "Instagram: https://www.instagram.com/youthscc",
+  "Facebook: https://www.facebook.com/YouthSCCMinistry/",
+].join("\n");
+
 /** YouTube's limits, and its rules for chapters to show up. */
 export const MAX_DESCRIPTION_BYTES = 5000;
 export const MAX_TITLE_CHARS = 100;

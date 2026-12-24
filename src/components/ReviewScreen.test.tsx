@@ -363,6 +363,41 @@ describe("ReviewScreen", () => {
     expect(screen.queryByText("(from last time — change if needed)")).toBeNull();
   });
 
+  it("starts from the speaker the AI read from the plan, before the most recent one", async () => {
+    const base = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: unknown) =>
+      cmd === "get_settings"
+        ? Promise.resolve({ upload_privacy: "public", youtube_playlist_id: null, recent_preachers: ["Pastor Y"] })
+        : base(cmd, args)
+    );
+    const transcription = {
+      segments: [],
+      full_text: "",
+      sermon_start: 0,
+      sermon_end: 600,
+      suggested_title: TITLE,
+      suggested_description: null,
+      suggested_chapters: null,
+      suggested_preacher: "Peter Sample",
+    };
+    const plan = {
+      plan_id: "9001",
+      service_type_id: "11",
+      service_type: "Youth Service",
+      plan_title: null,
+      starts_at: "2026-12-23T03:30:00Z",
+      plan_url: "https://services.planningcenteronline.com/plans/9001",
+      context: "Main Sermon | Peter Sample",
+    };
+    render(<ReviewScreen video={video({ review: { title: null, description: null, preacher: null }, transcription, plan })} onBack={() => {}} />);
+    await waitFor(() => expect(invoke.mock.calls.some(([c]) => c === "get_settings")).toBe(true));
+    await act(async () => {});
+    expect((screen.getByLabelText("Preacher") as HTMLInputElement).value).toBe("Peter Sample");
+    expect(screen.getByText("(from the Planning Center plan — check it)")).toBeTruthy();
+    expect(screen.getByText(/Matched: Youth Service/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "open in Planning Center" })).toBeTruthy();
+  });
+
   it("doesn't call a saved speaker a guess", async () => {
     const base = invoke.getMockImplementation()!;
     invoke.mockImplementation((cmd: string, args?: unknown) =>

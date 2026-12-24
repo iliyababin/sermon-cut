@@ -122,6 +122,26 @@ export function SettingsYouTube({
           <FieldError message={fieldErrors.youtube_playlist_id} />
         </div>
       )}
+
+      <div className="mt-4">
+        <label className="flex items-start gap-3 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={settings.auto_upload}
+            onChange={(e) => edit("auto_upload", e.target.checked, 0)}
+            className="mt-1 rounded"
+          />
+          <span>
+            <span className="block text-sm font-medium">Upload new recordings automatically</span>
+            <span className="block text-sm text-muted-foreground">
+              When a recording that was processed automatically matches a Planning Center service and has a sermon,
+              a title and a speaker, it uploads after a two-minute countdown (with the default playlist and the last
+              privacy used), unless you cancel it or review it first. Only while Sermon Cut is open.
+            </span>
+          </span>
+        </label>
+        <FieldError message={fieldErrors.auto_upload} />
+      </div>
     </div>
   );
 }

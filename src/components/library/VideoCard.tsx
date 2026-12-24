@@ -22,6 +22,7 @@ import type { LibraryStatus, LibraryVideo, ProcessingStage, VideoStorage } from 
 import { formatFileSize } from "@/lib/utils";
 import { LocalImage } from "../LocalImage";
 import { UploadWarnings } from "../UploadWarnings";
+import { AutoUploadNotice } from "../AutoUploadNotice";
 
 export interface ProcessingProgress {
   video_id: string;
@@ -145,6 +146,8 @@ export function VideoCard(props: VideoCardProps) {
             </p>
           </div>
         )}
+
+        {video.status === "ready_for_review" && <AutoUploadNotice videoId={video.id} onReviewFirst={props.onOpen} className="mt-2" />}
 
         {/* Any status: a failed re-process keeps the earlier results and says why. */}
         {video.error && (

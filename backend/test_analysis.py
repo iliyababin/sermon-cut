@@ -13,8 +13,11 @@ from analysis import (  # noqa: E402
     MAX_BODY_BYTES,
     OPENROUTER_MAX_RETRIES,
     OPENROUTER_TIMEOUT_SECONDS,
+    MAX_PLAN_CONTEXT,
     BodyTooLarge,
+    build_analysis_prompt,
     build_response,
+    clean_plan_context,
     declared_length,
     format_timestamp,
     format_transcript,
@@ -121,7 +124,18 @@ class BuildResponseTests(unittest.TestCase):
             "title": "Faith Over Fear",
             "description": "Why?",
             "chapters": [{"time": 3000, "title": "Intro"}, {"time": 3600, "title": "Main"}],
+            "preacher": None,
         })
+
+    def test_the_preacher_is_returned(self):
+        analysis = {"sermon_found": True, "sermon_start": "1:00", "sermon_end": "9:00",
+                    "preacher": "  Peter Sample "}
+        sa = build_response(SEGMENTS, "t", analysis)["sermon_analysis"]
+        self.assertEqual(sa["preacher"], "Peter Sample")
+        for missing in [{}, {"preacher": ""}, {"preacher": 7}]:
+            with self.subTest(missing=missing):
+                sa = build_response(SEGMENTS, "t", {"sermon_found": True, **missing})["sermon_analysis"]
+                self.assertIsNone(sa["preacher"])
 
     def test_no_sermon_found_has_null_fields(self):
         analysis = {"sermon_found": False, "sermon_start": None, "sermon_end": None,
@@ -153,6 +167,42 @@ class BuildResponseTests(unittest.TestCase):
         self.assertEqual(body["text"], "t")
         self.assertIsNone(body["sermon_analysis"])
         self.assertEqual(body["analysis_error"], "boom")
+
+
+class PlanPromptTests(unittest.TestCase):
+    TEMPLATE = 'Find the sermon. Return {{"preacher": "..."}}.\n{plan_section}\nTRANSCRIPT:\n{transcript}'
+    PLAN = 'Youth Service, Tuesday December 22 2026, 7:30 PM\n- Main Sermon | Peter Sample "The Light {That} Came"'
+
+    def test_without_a_plan_the_prompt_is_as_before(self):
+        for plan in [None, "", "   ", 42, ["x"]]:
+            with self.subTest(plan=plan):
+                prompt = build_analysis_prompt(self.TEMPLATE, "[00:00] Hi\n", plan)
+                self.assertEqual(prompt, 'Find the sermon. Return {"preacher": "..."}.\n\nTRANSCRIPT:\n[00:00] Hi\n')
+                self.assertNotIn("SERVICE PLAN", prompt)
+
+    def test_with_a_plan_it_comes_before_the_transcript(self):
+        prompt = build_analysis_prompt(self.TEMPLATE, "[00:00] Hi\n", self.PLAN)
+        self.assertIn("SERVICE PLAN", prompt)
+        self.assertIn('Peter Sample "The Light {That} Came"', prompt)
+        self.assertIn("Main Sermon", prompt)
+        self.assertIn("spelled", prompt)
+        self.assertLess(prompt.index("Peter Sample"), prompt.index("TRANSCRIPT:"))
+        self.assertTrue(prompt.endswith("TRANSCRIPT:\n[00:00] Hi\n"))
+
+    def test_the_plan_is_capped(self):
+        self.assertEqual(len(clean_plan_context("x" * (MAX_PLAN_CONTEXT + 500))), MAX_PLAN_CONTEXT)
+        self.assertEqual(clean_plan_context("  plan  "), "plan")
+        self.assertIsNone(clean_plan_context(None))
+
+    def test_the_real_prompt_has_a_place_for_the_plan(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py"), encoding="utf-8") as f:
+            app = f.read()
+        prompt = app.split('ANALYSIS_PROMPT = """', 1)[1].split('"""', 1)[0]
+        self.assertIn("{plan_section}", prompt)
+        self.assertLess(prompt.index("{plan_section}"), prompt.index("{transcript}"))
+        # Formats with and without a plan (no stray braces).
+        build_analysis_prompt(prompt, "t", None)
+        build_analysis_prompt(prompt, "t", self.PLAN)
 
 
 class RunAnalysisSafelyTests(unittest.TestCase):

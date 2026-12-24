@@ -33,7 +33,9 @@ from fastapi.responses import JSONResponse
 
 from analysis import (
     BodyTooLarge,
+    build_analysis_prompt,
     build_response,
+    clean_plan_context,
     format_transcript,
     openrouter_client_kwargs,
     parse_analysis,
@@ -114,13 +116,13 @@ Your tasks:
 2. Compare their lengths and select the LONGEST one (this is the main sermon)
 3. Create a catchy YouTube title (3-7 words) - punchy, clickable
 4. Write exactly 3 sentences for the description - start with a rhetorical question that hooks the reader, then describe the themes naturally in an inviting tone
-5. Identify the speaker's name if mentioned
+5. Identify the main sermon's speaker: their full name from the service plan below when there is one (spelled as there), else as said in the transcript, else null
 6. Create 3-6 chapter timestamps using ABSOLUTE TRANSCRIPT TIMESTAMPS
 
 Return JSON:
 - If sermon found: {{"sermon_found": true, "sermon_start": "HH:MM:SS", "sermon_end": "HH:MM:SS", "title": "...", "description": "...", "preacher": "Name or null", "chapters": [["50:00", "Intro"], ["55:00", "Main Point"], ...], "reason": "..."}}
 - If NO sermon: {{"sermon_found": false, "reason": "..."}}
-
+{plan_section}
 TRANSCRIPT:
 {transcript}"""
 
@@ -215,11 +217,13 @@ def transcribe(audio_path: str):
     return segments, full_text
 
 
-def analyze(segments: list) -> dict:
-    """Ask the LLM to locate the sermon. Returns the raw analysis dict."""
+def analyze(segments: list, plan_context=None) -> dict:
+    """Ask the LLM to locate the sermon, with the church's service plan
+    when the app sent one. Returns the raw analysis dict."""
     from openai import OpenAI
 
     timestamped = format_transcript(segments)
+    prompt = build_analysis_prompt(ANALYSIS_PROMPT, timestamped, plan_context)
 
     model_name = os.environ.get("ANALYSIS_MODEL", "anthropic/claude-sonnet-5.5")
     print(f"[INFO] Analyzing transcript with {model_name}...")
@@ -232,7 +236,7 @@ def analyze(segments: list) -> dict:
         max_tokens=2048,
         response_format=SERMON_SCHEMA,
         messages=[
-            {"role": "user", "content": ANALYSIS_PROMPT.format(transcript=timestamped)}
+            {"role": "user", "content": prompt}
         ],
     )
 
@@ -278,7 +282,9 @@ def transcribe_gpu(audio: bytes) -> tuple:
 async def transcribe_audio(request: Request):
     """Transcribe audio and locate the sermon.
 
-    Request:  {"audio_base64": "..."}  — 16 kHz mono Opus works well
+    Request:  {"audio_base64": "...", "plan_context"?: "..."}  — 16 kHz mono
+              Opus works well; plan_context is the church's service plan
+              (optional, capped at MAX_PLAN_CONTEXT; older apps don't send it)
     Response: {"success", "segments", "text", "sermon_analysis", "analysis_error"?}
     A failed analysis keeps the transcript: sermon_analysis is null and
     analysis_error says why. Bodies over MAX_BODY_BYTES get a 413 before
@@ -307,6 +313,9 @@ async def transcribe_audio(request: Request):
         return fail("Request body must be a JSON object", 400)
     del body
 
+    plan_context = clean_plan_context(data.get("plan_context"))
+    # Its size only: it names people.
+    print(f"[INFO] Service plan: {len(plan_context) if plan_context else 0} chars")
     audio_base64 = data.get("audio_base64")
     if not audio_base64:
         return fail("audio_base64 is required", 400)
@@ -323,7 +332,7 @@ async def transcribe_audio(request: Request):
         return fail(f"Transcription failed: {e}")
 
     # The analysis call blocks for up to a couple of minutes; keep it off the loop.
-    analysis, analysis_error = await asyncio.to_thread(run_analysis_safely, analyze, segments)
+    analysis, analysis_error = await asyncio.to_thread(run_analysis_safely, analyze, segments, plan_context)
     print(f"[INFO] Analysis: {analysis if analysis is not None else analysis_error}")
 
     return JSONResponse(

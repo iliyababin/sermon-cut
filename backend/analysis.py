@@ -115,13 +115,57 @@ def shape_analysis(analysis: dict) -> dict:
             "reason": reason if isinstance(reason, str) else None,
         }
 
+    preacher = analysis.get("preacher")
+    preacher = preacher.strip() if isinstance(preacher, str) else None
     return {
         "sermon_start": seconds("sermon_start"),
         "sermon_end": seconds("sermon_end"),
         "title": analysis.get("title"),
         "description": analysis.get("description"),
         "chapters": _chapters(analysis.get("chapters")),
+        "preacher": preacher or None,
     }
+
+
+# --- The service plan ------------------------------------------------------
+
+# The app sends at most 4 KB of the church's Planning Center plan for the
+# recording (src-tauri/src/planning_center.rs, plan_context); anything
+# longer is cut here too.
+MAX_PLAN_CONTEXT = 4096
+
+PLAN_SECTION = """
+THE CHURCH'S SERVICE PLAN for this recording, from Planning Center (who was
+scheduled to speak, and the order of service; songs left out):
+---
+{plan}
+---
+Use the plan to tell which talk is the main sermon: an item called "Main
+Sermon" (or the plan's equivalent, e.g. "Проповедь") marks the one to cut
+when there are several. Take the preacher's full name from the plan, spelled
+exactly as there, and the sermon title if the plan gives one (as a hint for
+the YouTube title, which still follows the rules above). The plan doesn't say
+when things happened: sermon_start, sermon_end and chapters still come only
+from the transcript's timestamps. If the plan and the transcript disagree
+about who spoke, trust the transcript.
+"""
+
+
+def clean_plan_context(raw):
+    """The plan context from a request: a non-empty string, capped, or None
+    (missing, empty, or not a string, as from an older app)."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()[:MAX_PLAN_CONTEXT].strip()
+    return text or None
+
+
+def build_analysis_prompt(template: str, transcript: str, plan_context=None) -> str:
+    """The analysis prompt: `template` with the transcript, and the plan's
+    section where it says `{plan_section}` (nothing there without a plan)."""
+    plan = clean_plan_context(plan_context)
+    section = PLAN_SECTION.format(plan=plan) if plan else ""
+    return template.format(transcript=transcript, plan_section=section)
 
 
 def build_response(segments, text, analysis, analysis_error=None) -> dict:

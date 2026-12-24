@@ -60,7 +60,13 @@ To retarget the analysis at a different kind of service, edit
 
 ## API
 
-**POST** `/` → `{"audio_base64": "<base64>"}`
+**POST** `/` → `{"audio_base64": "<base64>", "plan_context": "<text>"}`
+
+`plan_context` is optional: the church's Planning Center plan for the
+recording (who was scheduled to speak, the order of service without songs),
+at most 4 KB. With it the AI picks the talk the plan marks as the main sermon
+and takes the preacher's name as the plan spells it; timings still come from
+the transcript. Without it (older apps) the analysis is as before.
 
 Any format ffmpeg can read works. The desktop app sends 16 kHz mono Opus at
 24 kb/s (`ffmpeg -vn -ar 16000 -ac 1 -c:a libopus -b:a 24k -application voip`),
@@ -77,7 +83,8 @@ transcribed the same as WAV. The app caps uploads at 200 MB and videos at 3 hour
     "sermon_end": 5400,
     "title": "Faith Over Fear",
     "description": "...",
-    "chapters": [{"time": 3120, "title": "Intro"}]
+    "chapters": [{"time": 3120, "title": "Intro"}],
+    "preacher": "Peter Sample"
   }
 }
 ```

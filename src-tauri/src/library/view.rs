@@ -47,6 +47,8 @@ pub struct LibraryVideo {
     /// video being processed now as the first.
     pub queue_position: Option<usize>,
     pub queue_length: Option<usize>,
+    /// Its automatic upload: counting down, or why it waits.
+    pub auto_upload: Option<AutoUpload>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -185,6 +187,7 @@ impl Inner {
             busy: self.is_busy(&e.id),
             queue_position,
             queue_length: queue_position.map(|_| self.queue.len() + ahead),
+            auto_upload: self.auto_upload_of(e),
         }
     }
 
@@ -216,6 +219,7 @@ impl Inner {
             busy: true,
             queue_position: None,
             queue_length: None,
+            auto_upload: None,
         }
     }
 

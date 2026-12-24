@@ -146,6 +146,8 @@ impl Library {
         }
         // Asked for again: it may be restarted after a crash again.
         g.entry_mut(id)?.process_attempts = 0;
+        // Processed again: whatever its upload was waiting for is redone.
+        g.auto_uploads.remove(id);
         g.queue.push_back(id.to_string());
         if !g.manifest.queue.iter().any(|q| q == id) {
             g.manifest.queue.push(id.to_string());
@@ -287,6 +289,7 @@ impl Library {
             };
             // A job that saw the cancel itself (just before its commit).
             let result = if token.is_cancelled() && !matches!(result, Some(Ok(()))) { None } else { result };
+            let new_recording = matches!(result, Some(Ok(()))) && self.ran_as_new_recording(&id);
             if let Some(notice) = self.finish_job(&id, &result) {
                 log::info!("The cancel for {} came too late; processing finished", id);
                 app_state.lock().await.notices.push(notice.to_string());
@@ -300,6 +303,9 @@ impl Library {
             if let Some(Ok(())) = &result {
                 let title = self.title_of(&id);
                 crate::notify::notify(&app, crate::notify::Event::Processed { title: &title });
+            }
+            if new_recording {
+                self.offer_auto_upload(&app_state, &id).await;
             }
             if let Some(Err(err)) = &result {
                 log::error!("Processing {} failed after {}: {}", id, took(started), err);

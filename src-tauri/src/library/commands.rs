@@ -472,6 +472,38 @@ pub async fn youtube_upload_video(
     result.map_err(|e| e.user_message())
 }
 
+/// Cancel a new recording's automatic upload countdown.
+#[tauri::command]
+pub async fn cancel_auto_upload(lib: State<'_, LibraryHandle>, app_handle: AppHandle, video_id: String) -> Result<(), String> {
+    lib.cancel_auto_upload(&video_id);
+    changed(&app_handle);
+    Ok(())
+}
+
+/// The countdown ended: claim the automatic upload (refused if it may no
+/// longer go, saying why). The webview then renders the thumbnail and
+/// uploads as the review would.
+#[tauri::command]
+pub async fn start_auto_upload(
+    lib: State<'_, LibraryHandle>,
+    state: State<'_, AppStateHandle>,
+    app_handle: AppHandle,
+    video_id: String,
+) -> Result<(), String> {
+    let result = lib.start_auto_upload(&state, &video_id).await;
+    changed(&app_handle);
+    result
+}
+
+/// The automatic upload failed before or during the upload: its card says so.
+#[tauri::command]
+pub async fn auto_upload_failed(lib: State<'_, LibraryHandle>, app_handle: AppHandle, video_id: String, message: String) -> Result<(), String> {
+    log::warn!("The automatic upload of {} didn't finish", video_id);
+    lib.auto_upload_failed(&video_id, &message);
+    changed(&app_handle);
+    Ok(())
+}
+
 /// YouTube refuses a video without a title (and the webview disables
 /// Upload then); refused here too, before anything starts.
 fn check_title(title: &str) -> Result<(), String> {

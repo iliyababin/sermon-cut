@@ -14,6 +14,8 @@ impl Library {
         render_key: Option<String>,
     ) -> Result<UploadJob<'_>, String> {
         let (busy, paths, entry, data) = self.begin_op(id).await?;
+        // Uploaded by hand: no countdown left to run.
+        self.inner().auto_uploads.remove(id);
         type Prepared = (PathBuf, Option<(PathBuf, Vec<u8>)>, Option<Vec<crate::state::TranscriptSegment>>);
         let (video, hash) = (id.to_string(), entry.fingerprint.hash.clone());
         let file_name = entry.file_name.clone();

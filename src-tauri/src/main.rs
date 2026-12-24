@@ -323,6 +323,9 @@ fn main() {
             library::commands::forget_upload_session,
             library::commands::youtube_update_metadata,
             library::commands::retry_thumbnail,
+            library::commands::cancel_auto_upload,
+            library::commands::start_auto_upload,
+            library::commands::auto_upload_failed,
             library::commands::check_library_folder,
         ])
         .build(tauri::generate_context!())

@@ -36,6 +36,9 @@ mod downloads;
 #[path = "view.rs"]
 mod view;
 pub use view::*;
+#[path = "auto_upload.rs"]
+mod auto_upload;
+pub use auto_upload::*;
 
 pub type AppStateHandle = Arc<tokio::sync::Mutex<AppState>>;
 
@@ -161,6 +164,9 @@ struct Inner {
     /// readable): they were there too, so when a later scan adds them they
     /// count as already there as well.
     baseline_settling: HashSet<String>,
+    /// New recordings' automatic uploads, counting down or waiting with a
+    /// reason (see auto_upload.rs). This session's only.
+    auto_uploads: std::collections::HashMap<String, AutoUpload>,
 }
 
 pub struct Library {
@@ -453,6 +459,7 @@ impl Library {
                 updating: false,
                 baseline_scan: false,
                 baseline_settling: HashSet::new(),
+                auto_uploads: std::collections::HashMap::new(),
             }),
             scan_lock: tokio::sync::Mutex::new(()),
             lock_file_mutex: tokio::sync::Mutex::new(()),
@@ -950,6 +957,7 @@ impl Library {
         let (_busy, paths) = self.mark_removing(id, |_| Ok(()))?;
         self.remove_video_files(&paths, id)?;
         let mut g = self.inner();
+        g.auto_uploads.remove(id);
         let e = g.entry_mut(id).map_err(|_| ENTRY_GONE.to_string())?;
         e.status = EntryStatus::New;
         e.error = None;

@@ -82,6 +82,8 @@ pub struct VideoDetail {
     /// The YouTube URL of another library entry with the same file (same
     /// content hash) that was already uploaded, for the confirm dialog.
     pub duplicate_upload: Option<String>,
+    /// The Planning Center plan the recording was matched to.
+    pub plan: Option<PlanMatch>,
 }
 
 /// A thumbnail source on the review screen.
@@ -355,6 +357,7 @@ impl Library {
         let transcription = manifest::load_transcript(&dir)
             .filter(|t| t.file_hash == hash)
             .map(|t| t.transcription);
+        let plan = manifest::load_plan(&dir, &hash);
         let abs = |name: &String| path_string(&dir.join(name));
         let thumbnail_options = data
             .thumbnail_options
@@ -391,6 +394,7 @@ impl Library {
             selected_thumbnail: data.selected_thumbnail.as_ref().map(abs),
             review: data.review,
             duplicate_upload,
+            plan,
         })
     }
 }

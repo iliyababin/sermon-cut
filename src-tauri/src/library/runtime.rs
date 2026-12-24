@@ -5,7 +5,8 @@
 
 use super::fsutil::{self, TMP_MARKER};
 use super::lock::{self, Acquire};
-use super::manifest::{self, Loaded, Manifest, Orphan, Render, Review, TranscriptFile, VideoData};
+use super::manifest::{self, Loaded, Manifest, Orphan, PlanFile, Render, Review, TranscriptFile, VideoData};
+use crate::planning_center::PlanMatch;
 use super::scan::{self, FileObs, ObsState, Reconciled, ScanCache};
 use super::{is_valid_file_name, is_valid_id, new_id, Entry, EntryStatus, Fingerprint, LibraryPaths, UploadRecord, MAX_RESTARTS, MAX_TRANSCRIBE_SECS, VIDEO_EXTENSIONS};
 use crate::state::{AppState, ProcessingStage, TranscriptionResult};

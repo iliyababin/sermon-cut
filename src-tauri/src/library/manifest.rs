@@ -569,6 +569,35 @@ pub fn save_transcript(dir: &Path, transcript: &TranscriptFile) -> Result<(), St
     fsutil::write_json_atomic(&dir.join("transcript.json"), transcript)
 }
 
+/// videos/<id>/plan.json: the Planning Center plan the recording was
+/// matched to. Kept by a reprocess (like the transcript, and keyed to the
+/// file's hash the same way); gone with the folder when the file is
+/// replaced or reset.
+pub const PLAN_FILE: &str = "plan.json";
+const MAX_PLAN_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanFile {
+    pub file_hash: String,
+    pub plan: crate::planning_center::PlanMatch,
+}
+
+/// The plan matched to the file with `hash`, if there is one.
+pub fn load_plan(dir: &Path, hash: &str) -> Option<crate::planning_center::PlanMatch> {
+    match fsutil::read_json::<PlanFile>(&dir.join(PLAN_FILE), MAX_PLAN_BYTES) {
+        Ok(Some(f)) if f.file_hash == hash => Some(f.plan),
+        Ok(_) => None,
+        Err(e) => {
+            log::warn!("Ignoring unreadable {}/{}: {}", dir.display(), PLAN_FILE, e);
+            None
+        }
+    }
+}
+
+pub fn save_plan(dir: &Path, plan: &PlanFile) -> Result<(), String> {
+    fsutil::write_json_atomic(&dir.join(PLAN_FILE), plan)
+}
+
 /// Remove everything processing made for a video, keeping nothing.
 pub fn remove_video_dir(paths: &LibraryPaths, id: &str) -> Result<(), String> {
     let dir = paths.video_dir(id)?;

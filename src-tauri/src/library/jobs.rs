@@ -19,6 +19,9 @@ pub(crate) trait JobTools: Sync {
     /// Thumbnail options (and their plain crops) for the cut, into `out`;
     /// returns their paths.
     async fn thumbnails(&self, video: &Path, start: f64, end: f64, title: &str, out: &Path) -> Result<Vec<String>, String>;
+    /// The Planning Center plan of the service recorded at `at`, among
+    /// the chosen service types; None when not signed in or none matches.
+    async fn find_plan(&self, app_state: &AppStateHandle, at: chrono::DateTime<chrono::FixedOffset>) -> Result<Option<PlanMatch>, String>;
 }
 
 /// ffmpeg and the thumbnail model.
@@ -36,6 +39,21 @@ impl JobTools for RealTools {
     }
     async fn thumbnails(&self, video: &Path, start: f64, end: f64, title: &str, out: &Path) -> Result<Vec<String>, String> {
         crate::thumbnail::generate_thumbnail_options(video, start, end, title, out, 10).await
+    }
+    async fn find_plan(&self, app_state: &AppStateHandle, at: chrono::DateTime<chrono::FixedOffset>) -> Result<Option<PlanMatch>, String> {
+        use crate::planning_center::{Api, Endpoints, PcoError};
+        let types = {
+            let s = app_state.lock().await;
+            if !s.settings.planning_center_auth.as_ref().is_some_and(|a| a.signed_in()) {
+                return Ok(None);
+            }
+            s.settings.planning_center_service_types.clone()
+        };
+        let endpoints = Endpoints::pco();
+        match Api::new(&endpoints, app_state).find_plan(&types, at).await {
+            Err(PcoError::NotSignedIn) => Ok(None),
+            other => other.map_err(|e| e.to_string()),
+        }
     }
 }
 
@@ -338,6 +356,11 @@ impl Library {
         let staging = staging_dir.0.clone();
         let video_dir = paths.ensure_video_dir(id)?;
 
+        // Before transcribing: the service plan tells the AI which talk is
+        // the sermon and who gave it.
+        progress(ProcessingStage::ExtractingAudio, 2.0, "Looking for the service in Planning Center...");
+        let plan = self.plan_for(app_state, id, &video_path, &video_dir, &expected, tools).await;
+
         let cached = manifest::load_transcript(&video_dir).filter(|t| t.file_hash == expected.hash);
         let transcription = match cached {
             Some(t) => {
@@ -356,7 +379,8 @@ impl Library {
                 // it has been going.
                 let started = std::time::Instant::now();
                 let audio_path = path_string(&audio);
-                let transcribe = crate::modal::transcribe_audio(&audio_path, &api_url, api_key.as_deref(), None);
+                let plan_context = plan.as_ref().map(|p| p.context.as_str());
+                let transcribe = crate::modal::transcribe_audio(&audio_path, &api_url, api_key.as_deref(), plan_context);
                 tokio::pin!(transcribe);
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
                 let result = loop {
@@ -436,6 +460,63 @@ impl Library {
         drop(staging_dir);
         progress(ProcessingStage::Complete, 100.0, "Processing complete!");
         Ok(())
+    }
+
+    /// The plan this recording was matched to: the one saved with it (a
+    /// reprocess), or a new match (saved, so the next run reuses it).
+    /// Anything that goes wrong just means no plan; the job goes on.
+    async fn plan_for<T: JobTools>(
+        &self,
+        app_state: &AppStateHandle,
+        id: &str,
+        video_path: &Path,
+        video_dir: &Path,
+        expected: &Fingerprint,
+        tools: &T,
+    ) -> Option<PlanMatch> {
+        let (dir, hash) = (video_dir.to_path_buf(), expected.hash.clone());
+        if let Some(plan) = blocking(move || manifest::load_plan(&dir, &hash)).await.ok().flatten() {
+            log::info!("Using the saved Planning Center plan {} ({})", plan.plan_id, plan.service_type);
+            return Some(plan);
+        }
+        let at = self.recorded_time(id, video_path, expected).await?;
+        let plan = match tools.find_plan(app_state, at).await {
+            Ok(plan) => plan?,
+            Err(e) => {
+                log::warn!("Couldn't look for the service in Planning Center: {}", e);
+                return None;
+            }
+        };
+        let file = PlanFile { file_hash: expected.hash.clone(), plan: plan.clone() };
+        let (dir, lock) = (video_dir.to_path_buf(), self.video_lock(id));
+        let saved = blocking(move || {
+            let _v = hold(&lock);
+            manifest::save_plan(&dir, &file)
+        })
+        .await;
+        if let Err(e) = saved.and_then(|r| r) {
+            log::warn!("Couldn't save the matched plan: {}", e);
+        }
+        Some(plan)
+    }
+
+    /// When the recording was made: the entry's, or found now (and kept)
+    /// if a scan hasn't yet.
+    async fn recorded_time(&self, id: &str, video_path: &Path, expected: &Fingerprint) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        if let Some(t) = self.inner().entry(id).ok().and_then(|e| e.recorded_time()) {
+            return Some(t);
+        }
+        let (path, mtime) = (video_path.to_path_buf(), expected.mtime_ms);
+        let (time, from) = blocking(move || super::super::recorded::find(&path, mtime, true)).await.ok().flatten()?;
+        let mut g = self.inner();
+        if let Ok(e) = g.entry_mut(id) {
+            if e.fingerprint.hash == expected.hash && e.recorded_at.is_none() {
+                e.recorded_at = Some(time.to_rfc3339());
+                e.recorded_from = Some(from);
+                g.save_logged();
+            }
+        }
+        Some(time)
     }
 
     /// Swap a job's outputs in and mark the video ready. Nothing else
@@ -628,6 +709,9 @@ mod tests {
     #[derive(Default)]
     struct FakeTools {
         calls: std::sync::Mutex<Vec<String>>,
+        /// What Planning Center has for the recording, and when it was asked.
+        plan: Option<PlanMatch>,
+        plan_asks: std::sync::Mutex<Vec<chrono::DateTime<chrono::FixedOffset>>>,
     }
 
     impl JobTools for FakeTools {
@@ -656,6 +740,10 @@ mod tests {
                 paths.push(path_string(&p));
             }
             Ok(paths)
+        }
+        async fn find_plan(&self, _: &AppStateHandle, at: chrono::DateTime<chrono::FixedOffset>) -> Result<Option<PlanMatch>, String> {
+            self.plan_asks.lock().unwrap().push(at);
+            Ok(self.plan.clone())
         }
     }
 
@@ -791,6 +879,84 @@ mod tests {
         assert_eq!(bodies.lock().unwrap().len(), 2);
         let review = manifest::load_video_data(&dir).review;
         assert_eq!((review.title.as_deref(), review.description.as_deref()), (Some("My Title"), Some("Mine")));
+    }
+
+    fn plan() -> PlanMatch {
+        PlanMatch {
+            plan_id: "9001".into(),
+            service_type_id: "11".into(),
+            service_type: "Youth Service".into(),
+            plan_title: None,
+            starts_at: "2026-12-23T03:30:00+00:00".into(),
+            plan_url: "https://services.planningcenteronline.com/plans/9001".into(),
+            context: "Youth Service\n- Main Sermon | Peter Sample".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_matched_plan_goes_to_the_ai_and_is_kept_for_a_reprocess() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("lib");
+        std::fs::create_dir(&root).unwrap();
+        let name = "2026-12-22 19-28-00.mkv";
+        std::fs::write(root.join(name), b"video").unwrap();
+        let lib = Library::new(root.to_string_lossy().to_string());
+        lib.open_blocking(false);
+        lib.inner().apply_scan(&[seen(&root, name)]);
+        let id = lib.inner().manifest.entries[0].id.clone();
+        let (url, bodies) = modal_mock(MODAL_REPLY).await;
+        let mut state = AppState::for_test();
+        state.settings.modal_api_url = url;
+        let app_state: AppStateHandle = Arc::new(tokio::sync::Mutex::new(state));
+        let run = |tools: FakeTools| {
+            let (lib, app_state, id) = (lib.clone(), app_state.clone(), id.clone());
+            async move {
+                let (started, _token) = lib.start_next().unwrap();
+                let result = lib.run_job_with(&app_state, &started, &|_, _, _| {}, &tools).await;
+                lib.finish_job(&id, &Some(result.clone()));
+                result.unwrap();
+                tools
+            }
+        };
+
+        lib.enqueue(&id).await.unwrap();
+        let tools = run(FakeTools { plan: Some(plan()), ..Default::default() }).await;
+        // Asked with the time in the name, which the entry now keeps (no
+        // scan filled it in here).
+        let asked = tools.plan_asks.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].naive_local().to_string(), "2026-12-22 19:28:00");
+        assert!(lib.inner().entry(&id).unwrap().recorded_at.is_some());
+        let sent: serde_json::Value = serde_json::from_slice(&bodies.lock().unwrap()[0]).unwrap();
+        assert_eq!(sent["plan_context"], plan().context);
+        let detail = lib.detail(&id).unwrap();
+        assert_eq!(detail.plan, Some(plan()));
+
+        // Reprocess: the saved plan again, without asking Planning Center,
+        // and it survives the commit.
+        lib.reprocess(&id).await.unwrap();
+        let tools = run(FakeTools::default()).await;
+        assert!(tools.plan_asks.lock().unwrap().is_empty());
+        let sent: serde_json::Value = serde_json::from_slice(&bodies.lock().unwrap()[1]).unwrap();
+        assert_eq!(sent["plan_context"], plan().context);
+        assert_eq!(lib.detail(&id).unwrap().plan, Some(plan()));
+    }
+
+    #[tokio::test]
+    async fn no_plan_means_no_context_and_nothing_saved() {
+        let (_t, lib, id, dir) = processed_library();
+        let (url, bodies) = modal_mock(MODAL_REPLY).await;
+        let mut state = AppState::for_test();
+        state.settings.modal_api_url = url;
+        let app_state: AppStateHandle = Arc::new(tokio::sync::Mutex::new(state));
+        lib.reprocess(&id).await.unwrap();
+        let (started, _token) = lib.start_next().unwrap();
+        let tools = FakeTools::default();
+        lib.run_job_with(&app_state, &started, &|_, _, _| {}, &tools).await.unwrap();
+        assert_eq!(tools.plan_asks.lock().unwrap().len(), 1);
+        let sent: serde_json::Value = serde_json::from_slice(&bodies.lock().unwrap()[0]).unwrap();
+        assert!(sent.get("plan_context").is_none());
+        assert!(!dir.join(manifest::PLAN_FILE).exists());
     }
 
     #[test]

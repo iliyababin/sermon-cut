@@ -46,10 +46,11 @@ pub(super) struct CommitJournal {
     pub(super) new: Vec<String>,
 }
 
-/// Generated files in a video folder: everything but the transcript and
-/// the review data.
+/// Generated files in a video folder: everything but the transcript, the
+/// matched plan and the review data.
 pub(super) fn is_output(name: &str) -> bool {
     name != "transcript.json"
+        && name != manifest::PLAN_FILE
         && name != "video.json"
         && !name.contains(TMP_MARKER)
         && !name.starts_with(manifest::RENDER_TMP_PREFIX)

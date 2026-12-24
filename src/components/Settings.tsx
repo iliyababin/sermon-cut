@@ -1,7 +1,21 @@
 import { useEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { getSettings, saveSettings, nextSettingsSeq, getAppFolders, checkLibraryFolder, youtubeGetAuthStatus, youtubeSignIn, youtubeSignOut, youtubeListPlaylists, errorMessage } from "@/lib/tauri";
-import type { Settings as SettingsType, YouTubeAuthStatus, PlaylistInfo } from "@/lib/types";
+import {
+  getSettings,
+  saveSettings,
+  nextSettingsSeq,
+  getAppFolders,
+  checkLibraryFolder,
+  youtubeGetAuthStatus,
+  youtubeSignIn,
+  youtubeSignOut,
+  youtubeListPlaylists,
+  planningCenterSignIn,
+  planningCenterSignOut,
+  planningCenterServiceTypes,
+  errorMessage,
+} from "@/lib/tauri";
+import type { Settings as SettingsType, YouTubeAuthStatus, PlaylistInfo, ServiceType } from "@/lib/types";
 import { settingsPatch } from "@/lib/settingsPatch";
 import { Loader2, CheckCircle } from "lucide-react";
 import { useUpdater } from "@/hooks/useUpdater";
@@ -10,6 +24,7 @@ import type { Field } from "./settings/fields";
 import { SettingsLibrary } from "./settings/SettingsLibrary";
 import { SettingsThumbnail } from "./settings/SettingsThumbnail";
 import { SettingsYouTube } from "./settings/SettingsYouTube";
+import { SettingsPlanningCenter } from "./settings/SettingsPlanningCenter";
 import { SettingsProcessing } from "./settings/SettingsProcessing";
 import { SettingsApplication } from "./settings/SettingsApplication";
 
@@ -27,6 +42,11 @@ export function Settings() {
   const [playlists, setPlaylists] = useState<PlaylistInfo[]>([]);
   const [playlistsLoading, setPlaylistsLoading] = useState(false);
   const [playlistsError, setPlaylistsError] = useState<string | null>(null);
+  const [pcoLoading, setPcoLoading] = useState(false);
+  const [pcoError, setPcoError] = useState<string | null>(null);
+  const [serviceTypes, setServiceTypes] = useState<ServiceType[]>([]);
+  const [serviceTypesLoading, setServiceTypesLoading] = useState(false);
+  const [serviceTypesError, setServiceTypesError] = useState<string | null>(null);
   const [resetConfirm, setResetConfirm] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [clearConfirm, setClearConfirm] = useState(false);
@@ -244,6 +264,55 @@ export function Settings() {
     }
   }
 
+  const pcoSignedIn = settings?.planning_center_status === "signed_in";
+  useEffect(() => {
+    if (pcoSignedIn) void loadServiceTypes();
+    else setServiceTypes([]);
+  }, [pcoSignedIn]);
+
+  async function loadServiceTypes() {
+    try {
+      setServiceTypesLoading(true);
+      setServiceTypesError(null);
+      setServiceTypes(await planningCenterServiceTypes());
+    } catch (err) {
+      setServiceTypesError(errorMessage(err, "Couldn't load the service types"));
+    } finally {
+      setServiceTypesLoading(false);
+    }
+  }
+
+  // As with YouTube: clicking again while waiting starts over.
+  const pcoRequest = useRef(0);
+  async function handlePcoSignIn() {
+    const request = ++pcoRequest.current;
+    try {
+      setPcoLoading(true);
+      setPcoError(null);
+      await planningCenterSignIn();
+      if (request !== pcoRequest.current) return;
+      await reloadSignIn();
+    } catch (err) {
+      if (request !== pcoRequest.current) return;
+      setPcoError(errorMessage(err, "Couldn't sign in to Planning Center"));
+    } finally {
+      if (request === pcoRequest.current) setPcoLoading(false);
+    }
+  }
+
+  async function handlePcoSignOut() {
+    try {
+      setPcoLoading(true);
+      setPcoError(null);
+      await planningCenterSignOut();
+      await reloadSignIn();
+    } catch (err) {
+      setPcoError(errorMessage(err, "Couldn't sign out of Planning Center"));
+    } finally {
+      setPcoLoading(false);
+    }
+  }
+
   // Sign-in changed on the backend: reload the settings, keeping any edit
   // that hasn't been saved yet.
   async function reloadSignIn() {
@@ -331,6 +400,21 @@ export function Settings() {
           playlistsLoading={playlistsLoading}
           playlistsError={playlistsError}
           loadPlaylists={loadPlaylists}
+        />
+
+        {/* Planning Center */}
+        <SettingsPlanningCenter
+          settings={settings}
+          edit={edit}
+          fieldErrors={fieldErrors}
+          loading={pcoLoading}
+          error={pcoError}
+          onSignIn={handlePcoSignIn}
+          onSignOut={handlePcoSignOut}
+          serviceTypes={serviceTypes}
+          serviceTypesLoading={serviceTypesLoading}
+          serviceTypesError={serviceTypesError}
+          loadServiceTypes={loadServiceTypes}
         />
 
         {/* Modal API */}

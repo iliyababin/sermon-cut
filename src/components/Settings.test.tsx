@@ -37,6 +37,11 @@ const initial: SettingsType = {
   youtube_signed_in: false,
   youtube_channel_name: null,  recent_preachers: [],
   auto_process: false,
+  auto_upload: true,
+  planning_center_status: "signed_out",
+  planning_center_organization: null,
+  planning_center_user: null,
+  planning_center_service_types: [],
 };
 
 function saves() {

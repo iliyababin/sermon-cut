@@ -108,6 +108,34 @@ export interface LibraryVideo {
    * processed as the first ("2 of 3"). */
   queue_position: number | null;
   queue_length: number | null;
+  /** A new recording's automatic upload: counting down, or why it waits
+   * (this session only). */
+  auto_upload?: AutoUpload | null;
+}
+
+export interface AutoUpload {
+  /** When the upload starts (ms since the epoch), unless cancelled. */
+  starts_at: number | null;
+  /** Why it won't start by itself. */
+  blocked: string | null;
+}
+
+/** The Planning Center plan a recording was matched to. */
+export interface PlanMatch {
+  plan_id: string;
+  service_type_id: string;
+  service_type: string;
+  plan_title: string | null;
+  /** When the service starts (RFC 3339). */
+  starts_at: string;
+  plan_url: string;
+  /** What the AI was told about the service. */
+  context: string;
+}
+
+export interface ServiceType {
+  id: string;
+  name: string;
 }
 
 export interface DownloadItem {
@@ -171,6 +199,8 @@ export interface VideoDetail extends LibraryVideo {
   /** YouTube URL of another library entry with the same file that was
    * already uploaded. */
   duplicate_upload: string | null;
+  /** The Planning Center plan it was matched to. */
+  plan?: PlanMatch | null;
 }
 
 /** A thumbnail source: a generated crop or a custom one. */
@@ -217,6 +247,8 @@ export interface TranscriptionResult {
   suggested_title: string | null;
   suggested_description: string | null;
   suggested_chapters: Chapter[] | null;
+  /** The speaker, as the AI read it (from the service plan when there was one). */
+  suggested_preacher?: string | null;
   /** Why the AI couldn't find the sermon; the whole video was kept. */
   analysis_error?: string | null;
   /** The AI ran but found no sermon, and says why (newer servers). */
@@ -246,6 +278,13 @@ export interface Settings {
   recent_preachers: string[];
   /** Process videos that appear in the library folder from now on. */
   auto_process: boolean;
+  /** Upload a new recording by itself when everything it needs is there. */
+  auto_upload: boolean;
+  planning_center_status: "signed_out" | "signed_in" | "expired";
+  planning_center_organization: string | null;
+  planning_center_user: string | null;
+  /** Service type ids recordings are matched against; empty means all. */
+  planning_center_service_types: string[];
 }
 
 /** The settings a save may change. Absent fields are left alone; for the
@@ -258,6 +297,8 @@ export interface SettingsPatch {
   logo_path?: string;
   youtube_playlist_id?: string;
   auto_process?: boolean;
+  auto_upload?: boolean;
+  planning_center_service_types?: string[];
 }
 
 export interface PlaylistInfo {

@@ -13,6 +13,11 @@ const saved: Settings = {
   youtube_signed_in: true,
   youtube_channel_name: "Youth",  recent_preachers: [],
   auto_process: false,
+  auto_upload: true,
+  planning_center_status: "signed_out",
+  planning_center_organization: null,
+  planning_center_user: null,
+  planning_center_service_types: [],
 };
 
 describe("settingsPatch", () => {
@@ -34,8 +39,24 @@ describe("settingsPatch", () => {
     expect(settingsPatch({ ...saved, auto_process: true }, saved)).toEqual({ auto_process: false });
   });
 
+  it("sends the chosen service types when the list changed", () => {
+    expect(settingsPatch(saved, { ...saved, planning_center_service_types: ["11"] })).toEqual({
+      planning_center_service_types: ["11"],
+    });
+    const chosen = { ...saved, planning_center_service_types: ["11", "12"] };
+    expect(settingsPatch(chosen, { ...chosen, planning_center_service_types: ["11", "12"] })).toEqual({});
+    expect(settingsPatch(chosen, { ...chosen, auto_upload: false })).toEqual({ auto_upload: false });
+  });
+
   it("never sends app-owned fields", () => {
-    const edited: Settings = { ...saved, upload_privacy: "private", youtube_signed_in: false, youtube_channel_name: null };
+    const edited: Settings = {
+      ...saved,
+      upload_privacy: "private",
+      youtube_signed_in: false,
+      youtube_channel_name: null,
+      planning_center_status: "expired",
+      planning_center_organization: "Church",
+    };
     expect(settingsPatch(saved, edited)).toEqual({});
   });
 });

@@ -12,6 +12,7 @@ import type {
   LibraryView,
   StorageView,
   VideoDetail,
+  ServiceType,
 } from "./types";
 
 export async function getVideoInfo(url: string): Promise<VideoInfo> {
@@ -228,6 +229,37 @@ export async function youtubeSignOut(): Promise<void> {
 
 export async function youtubeListPlaylists(): Promise<PlaylistInfo[]> {
   return invoke("youtube_list_playlists");
+}
+
+// Planning Center
+
+/** Sign in in the browser; resolves with the settings as they now are. */
+export async function planningCenterSignIn(): Promise<Settings> {
+  return invoke("planning_center_sign_in");
+}
+
+export async function planningCenterSignOut(): Promise<Settings> {
+  return invoke("planning_center_sign_out");
+}
+
+export async function planningCenterServiceTypes(): Promise<ServiceType[]> {
+  return invoke("planning_center_service_types");
+}
+
+// Automatic uploads (see src/lib/autoUpload.ts)
+
+export async function cancelAutoUpload(videoId: string): Promise<void> {
+  return invoke("cancel_auto_upload", { videoId });
+}
+
+/** The countdown ended: claim the upload. Rejects, saying why, if it may
+ * no longer go. */
+export async function startAutoUpload(videoId: string): Promise<void> {
+  return invoke("start_auto_upload", { videoId });
+}
+
+export async function autoUploadFailed(videoId: string, message: string): Promise<void> {
+  return invoke("auto_upload_failed", { videoId, message });
 }
 
 export async function youtubeUploadVideo(

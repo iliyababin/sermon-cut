@@ -525,14 +525,18 @@ impl<'a> Api<'a> {
     }
 
     pub async fn service_types(&self) -> Result<Vec<ServiceType>, PcoError> {
-        let reply = self.get("/services/v2/service_types?per_page=100&order=sequence").await?;
-        Ok(resources(&reply["data"])
+        let reply = self.get("/services/v2/service_types?per_page=100").await?;
+        let mut types: Vec<(i64, ServiceType)> = resources(&reply["data"])
             .filter_map(|r| {
                 let id = r["id"].as_str()?.to_string();
                 let name = r["attributes"]["name"].as_str().unwrap_or("").trim().to_string();
-                Some(ServiceType { name: if name.is_empty() { format!("Service type {}", id) } else { name }, id })
+                let sequence = r["attributes"]["sequence"].as_i64().unwrap_or(i64::MAX);
+                Some((sequence, ServiceType { name: if name.is_empty() { format!("Service type {}", id) } else { name }, id }))
             })
-            .collect())
+            .collect();
+        // In the church's own order.
+        types.sort_by_key(|(sequence, _)| *sequence);
+        Ok(types.into_iter().map(|(_, t)| t).collect())
     }
 
     /// The service times of `service_type`'s plans around `at`'s day.

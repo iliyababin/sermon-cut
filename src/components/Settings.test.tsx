@@ -41,7 +41,7 @@ const initial: SettingsType = {
   planning_center_status: "signed_out",
   planning_center_organization: null,
   planning_center_user: null,
-  planning_center_service_types: [],
+  planning_center_service_type: null,
 };
 
 function saves() {

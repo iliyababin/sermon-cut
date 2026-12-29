@@ -555,13 +555,12 @@ impl<'a> Api<'a> {
 
     /// The plan whose service `at` falls in (see `pick_service`), with its
     /// context for the AI. None when no plan's service window holds it.
-    pub async fn find_plan(&self, service_type_ids: &[String], at: DateTime<FixedOffset>) -> Result<Option<PlanMatch>, PcoError> {
-        let types: Vec<ServiceType> = self
-            .service_types()
-            .await?
-            .into_iter()
-            .filter(|t| service_type_ids.is_empty() || service_type_ids.contains(&t.id))
-            .collect();
+    pub async fn find_plan(&self, service_type_id: &str, at: DateTime<FixedOffset>) -> Result<Option<PlanMatch>, PcoError> {
+        let types: Vec<ServiceType> = self.service_types().await?.into_iter().filter(|t| t.id == service_type_id).collect();
+        if types.is_empty() {
+            log::warn!("The chosen Planning Center service type {} isn't there any more", service_type_id);
+            return Ok(None);
+        }
         let mut times = Vec::new();
         for service_type in &types {
             times.extend(self.service_times(service_type, at).await?);
@@ -1209,7 +1208,7 @@ mod tests {
         let lock = tokio::sync::Mutex::new(());
         let api = Api { endpoints: &e, state: &state, refresh_lock: &lock };
         let at = DateTime::parse_from_rfc3339("2026-12-22T19:28:00-08:00").unwrap();
-        assert!(api.find_plan(&[], at).await.unwrap().is_some());
+        assert!(api.find_plan("11", at).await.unwrap().is_some());
         mock.route("/oauth/token", 400, r#"{"error":"invalid_grant","error_description":"pco-refresh-new-0002 pco-access-new-0001"}"#);
         assert_eq!(access_token(&state, &e, true, &lock).await, Err(PcoError::Expired));
 
@@ -1421,7 +1420,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finds_the_plan_of_the_chosen_service_types() {
+    async fn finds_the_plan_of_the_chosen_service_type() {
         let mock = Mock::start().await;
         mock.route(
             "/services/v2/service_types",
@@ -1437,7 +1436,7 @@ mod tests {
         let api = Api { endpoints: &e, state: &state, refresh_lock: &lock };
         let at = DateTime::parse_from_rfc3339("2026-12-22T19:28:00-08:00").unwrap();
 
-        let found = api.find_plan(&["11".into()], at).await.unwrap().unwrap();
+        let found = api.find_plan("11", at).await.unwrap().unwrap();
         assert_eq!((found.plan_id.as_str(), found.service_type.as_str()), ("9001", "Youth Service"));
         assert_eq!(found.starts_at, "2026-12-23T03:30:00+00:00");
         assert_eq!(found.plan_url, "https://services.planningcenteronline.com/plans/9001");
@@ -1446,12 +1445,13 @@ mod tests {
         assert!(paths.contains(&"/services/v2/service_types/11/plans?filter=after,before&after=2026-12-21&before=2026-12-24&include=plan_times&per_page=25".to_string()), "{paths:?}");
         assert!(!paths.iter().any(|p| p.contains("/service_types/12/")), "only the chosen type");
 
-        // All types (none chosen): the English one has nothing near.
+        // The other type has nothing near; a type that's gone matches nothing.
         mock.route("/services/v2/service_types/12/plans?", 200, r#"{"data":[],"included":[]}"#);
-        assert_eq!(api.find_plan(&[], at).await.unwrap().unwrap().plan_id, "9001");
+        assert_eq!(api.find_plan("12", at).await.unwrap(), None);
+        assert_eq!(api.find_plan("99", at).await.unwrap(), None);
         // A day off: nothing.
         let other_day = DateTime::parse_from_rfc3339("2026-12-25T10:00:00-08:00").unwrap();
-        assert_eq!(api.find_plan(&[], other_day).await.unwrap(), None);
+        assert_eq!(api.find_plan("11", other_day).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -1462,7 +1462,7 @@ mod tests {
         let lock = tokio::sync::Mutex::new(());
         let api = Api { endpoints: &e, state: &state, refresh_lock: &lock };
         let at = DateTime::parse_from_rfc3339("2026-12-22T19:28:00-08:00").unwrap();
-        assert_eq!(api.find_plan(&[], at).await, Err(PcoError::NotSignedIn));
+        assert_eq!(api.find_plan("11", at).await, Err(PcoError::NotSignedIn));
         assert!(mock.seen().is_empty());
     }
 }

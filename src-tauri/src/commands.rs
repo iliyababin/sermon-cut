@@ -613,10 +613,10 @@ pub async fn planning_center_sign_in(
     log::info!("Signed in to Planning Center ({})", signed_in.organization_name.as_deref().unwrap_or("organization unknown"));
     let mut s = state.lock().await;
     let previous = s.settings.planning_center_auth.replace(signed_in.into_auth());
-    // Another church's service types mean nothing in this one.
+    // Another church's service type means nothing in this one.
     let same_church = previous.and_then(|p| p.organization_id) == s.settings.planning_center_auth.as_ref().and_then(|a| a.organization_id.clone());
     if !same_church {
-        s.settings.planning_center_service_types.clear();
+        s.settings.planning_center_service_type = None;
     }
     if let Err(e) = s.save() {
         log::error!("Failed to save the Planning Center sign-in: {}", e);
@@ -646,7 +646,7 @@ pub async fn planning_center_sign_out(state: State<'_, AppStateHandle>) -> Resul
     Ok(s.settings.view())
 }
 
-/// The church's service types, for choosing which ones recordings are
+/// The church's service types, for choosing the one recordings are
 /// matched against.
 #[tauri::command]
 pub async fn planning_center_service_types(state: State<'_, AppStateHandle>) -> Result<Vec<crate::planning_center::ServiceType>, String> {

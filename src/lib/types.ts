@@ -283,8 +283,8 @@ export interface Settings {
   planning_center_status: "signed_out" | "signed_in" | "expired";
   planning_center_organization: string | null;
   planning_center_user: string | null;
-  /** Service type ids recordings are matched against; empty means all. */
-  planning_center_service_types: string[];
+  /** The service type id recordings are matched against; null: none chosen, no matching. */
+  planning_center_service_type: string | null;
 }
 
 /** The settings a save may change. Absent fields are left alone; for the
@@ -298,7 +298,7 @@ export interface SettingsPatch {
   youtube_playlist_id?: string;
   auto_process?: boolean;
   auto_upload?: boolean;
-  planning_center_service_types?: string[];
+  planning_center_service_type?: string;
 }
 
 export interface PlaylistInfo {

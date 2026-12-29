@@ -29,6 +29,7 @@ pub struct AutoUpload {
 #[derive(Debug, Clone, Default)]
 pub struct AutoUploadFacts {
     pub planning_center_signed_in: bool,
+    pub service_type_chosen: bool,
     pub plan_matched: bool,
     pub sermon_found: bool,
     pub has_title: bool,
@@ -45,6 +46,8 @@ pub fn auto_upload_blocker(f: &AutoUploadFacts) -> Option<&'static str> {
         Some("it was uploaded before")
     } else if !f.planning_center_signed_in {
         Some("not signed in to Planning Center")
+    } else if !f.service_type_chosen {
+        Some("no Planning Center service chosen in Settings")
     } else if !f.plan_matched {
         Some("no Planning Center match")
     } else if !f.sermon_found {
@@ -89,11 +92,12 @@ impl Library {
     /// After a new recording's first processing: start its countdown, or
     /// say why it won't upload by itself.
     pub async fn offer_auto_upload(&self, app_state: &AppStateHandle, id: &str) {
-        let (on, planning_center, youtube) = {
+        let (on, planning_center, service_type_chosen, youtube) = {
             let s = app_state.lock().await;
             (
                 s.settings.auto_upload,
                 s.settings.planning_center_auth.as_ref().is_some_and(|a| a.signed_in()),
+                s.settings.planning_center_service_type.is_some(),
                 s.settings.youtube_auth.as_ref().is_some_and(|a| a.refresh_token.is_some() || a.access_token.is_some()),
             )
         };
@@ -116,6 +120,7 @@ impl Library {
         let t = transcription.as_ref();
         let facts = AutoUploadFacts {
             planning_center_signed_in: planning_center,
+            service_type_chosen,
             plan_matched,
             sermon_found: t.is_some_and(|t| t.sermon_start.is_some() && t.sermon_end.is_some()),
             has_title: filled(review.title.as_ref().or(t.and_then(|t| t.suggested_title.as_ref()))),
@@ -215,6 +220,7 @@ mod tests {
     fn ready() -> AutoUploadFacts {
         AutoUploadFacts {
             planning_center_signed_in: true,
+            service_type_chosen: true,
             plan_matched: true,
             sermon_found: true,
             has_title: true,
@@ -227,9 +233,10 @@ mod tests {
     #[test]
     fn everything_must_be_there_to_upload_by_itself() {
         assert_eq!(auto_upload_blocker(&ready()), None);
-        let cases: [(fn(&mut AutoUploadFacts), &str); 7] = [
+        let cases: [(fn(&mut AutoUploadFacts), &str); 8] = [
             (|f| f.uploaded = true, "it was uploaded before"),
             (|f| f.planning_center_signed_in = false, "not signed in to Planning Center"),
+            (|f| f.service_type_chosen = false, "no Planning Center service chosen in Settings"),
             (|f| f.plan_matched = false, "no Planning Center match"),
             (|f| f.sermon_found = false, "the AI didn't find the sermon"),
             (|f| f.has_preacher = false, "no speaker name"),
@@ -257,7 +264,8 @@ mod tests {
     }
 
     /// A processed library whose one video was matched, transcribed with a
-    /// sermon, title and speaker, and an app signed in to both services.
+    /// sermon, title and speaker, and an app signed in to both services with
+    /// its service chosen.
     fn matched() -> (tempfile::TempDir, Arc<Library>, String, AppStateHandle) {
         let (t, lib, id, dir) = processed_library();
         let hash = lib.inner().entry(&id).unwrap().fingerprint.hash.clone();
@@ -279,6 +287,7 @@ mod tests {
         s.settings.youtube_auth = Some(YouTubeAuth { refresh_token: Some("r".into()), ..Default::default() });
         s.settings.planning_center_auth =
             Some(crate::state::PlanningCenterAuth { refresh_token: Some("p".into()), ..Default::default() });
+        s.settings.planning_center_service_type = Some("11".into());
         (t, lib, id, Arc::new(tokio::sync::Mutex::new(s)))
     }
 

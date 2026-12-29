@@ -31,7 +31,7 @@ The app keeps its own files in a hidden `.sermon-cut` folder inside the library 
 
 Videos up to 3 hours long can be processed; trim longer recordings first.
 
-**Planning Center.** Sign in under Settings → Planning Center (any church's account works) and each recording is matched to the service it was made at, by when it was recorded (from an OBS-style file name such as `2026-12-22 19-31-05.mkv`, else the file's own creation time). The plan tells the AI which talk is the main sermon and who preached, so the review starts with the speaker filled in, and shows which plan it matched. Choose which service types to match against; none chosen means all.
+**Planning Center.** Sign in under Settings → Planning Center (any church's account works) and each recording is matched to the service it was made at, by when it was recorded (from an OBS-style file name such as `2026-12-22 19-31-05.mkv`, else the file's own creation time). The plan tells the AI which talk is the main sermon and who preached, so the review starts with the speaker filled in, and shows which plan it matched. Choose the service you record (e.g. "Youth Service"); until one is chosen, recordings aren't matched and nothing uploads by itself.
 
 **Hands-off uploads.** With "Process new videos automatically" on, a new recording that matched a plan and has a sermon, a title and a speaker uploads by itself after a two-minute countdown on its card (Cancel or Review first stop it), with the default playlist and the last privacy used. Turn it off under Settings → YouTube. It only runs while the app is open; a countdown going at quit is dropped. A recording that can't upload by itself says why on its card.
 

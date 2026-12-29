@@ -17,17 +17,6 @@ interface SettingsPlanningCenterProps {
   loadServiceTypes: () => void;
 }
 
-/** The chosen service types after ticking or unticking `id`. None chosen
- * means all; unticking one of "all" chooses the others, and the last one
- * ticked stays ticked. */
-export function toggleServiceType(chosen: string[], all: ServiceType[], id: string): string[] {
-  const current = chosen.length === 0 ? all.map((t) => t.id) : chosen;
-  const next = current.includes(id) ? current.filter((c) => c !== id) : [...current, id];
-  if (next.length === 0) return chosen;
-  // Every one ticked is the same as none chosen (new ones count too).
-  return all.length > 0 && all.every((t) => next.includes(t.id)) ? [] : next;
-}
-
 export function SettingsPlanningCenter({
   settings,
   edit,
@@ -42,7 +31,9 @@ export function SettingsPlanningCenter({
   loadServiceTypes,
 }: SettingsPlanningCenterProps) {
   const status = settings.planning_center_status;
-  const chosen = settings.planning_center_service_types;
+  const chosen = settings.planning_center_service_type;
+  // A saved choice that isn't in the list (any more) still shows as chosen.
+  const missing = chosen !== null && !serviceTypesLoading && !serviceTypes.some((t) => t.id === chosen);
   return (
     <div className="bg-card border border-border rounded-lg p-6">
       <h3 className="text-lg font-semibold mb-4">Planning Center</h3>
@@ -103,34 +94,42 @@ export function SettingsPlanningCenter({
       {error && <ErrorBanner className="mt-3" message={error} />}
 
       {status === "signed_in" && (
-        <fieldset className="mt-4">
-          <legend className="block text-sm font-medium mb-2">Service types</legend>
+        <div className="mt-4">
+          <label htmlFor="settings-service-type" className="block text-sm font-medium mb-2">
+            Service
+          </label>
           <p className="text-sm text-muted-foreground mb-2">
-            Recordings are matched against these. With none ticked, all of them are used.
+            The service you record. Each recording is matched to this service's plan for its date and time.
           </p>
           {serviceTypesLoading ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground py-2">
               <Loader2 className="w-4 h-4 animate-spin" />
-              Loading service types...
+              Loading services...
             </div>
           ) : (
-            <div className="space-y-1">
+            <select
+              id="settings-service-type"
+              value={chosen ?? ""}
+              onChange={(e) => edit("planning_center_service_type", e.target.value || null, 0)}
+              className="w-full px-4 py-2 border border-input rounded-lg focus:outline-hidden focus:ring-2 focus:ring-ring bg-background"
+            >
+              <option value="">Choose a service…</option>
+              {missing && <option value={chosen}>A service that's no longer in Planning Center</option>}
               {serviceTypes.map((t) => (
-                <label key={t.id} className="flex items-center gap-2 text-sm cursor-pointer">
-                  <input
-                    type="checkbox"
-                    className="rounded"
-                    checked={chosen.length === 0 || chosen.includes(t.id)}
-                    onChange={() => edit("planning_center_service_types", toggleServiceType(chosen, serviceTypes, t.id), 0)}
-                  />
+                <option key={t.id} value={t.id}>
                   {t.name}
-                </label>
+                </option>
               ))}
-            </div>
+            </select>
+          )}
+          {chosen === null && !serviceTypesLoading && (
+            <p className="text-sm text-amber-700 mt-2">
+              Choose one to fill in the speaker and title from Planning Center.
+            </p>
           )}
           {serviceTypesError && <ErrorBanner className="mt-2" message={serviceTypesError} onRetry={loadServiceTypes} />}
-          <FieldError message={fieldErrors.planning_center_service_types} />
-        </fieldset>
+          <FieldError message={fieldErrors.planning_center_service_type} />
+        </div>
       )}
     </div>
   );

@@ -42,15 +42,19 @@ impl JobTools for RealTools {
     }
     async fn find_plan(&self, app_state: &AppStateHandle, at: chrono::DateTime<chrono::FixedOffset>) -> Result<Option<PlanMatch>, String> {
         use crate::planning_center::{Api, Endpoints, PcoError};
-        let types = {
+        let service_type = {
             let s = app_state.lock().await;
             if !s.settings.planning_center_auth.as_ref().is_some_and(|a| a.signed_in()) {
                 return Ok(None);
             }
-            s.settings.planning_center_service_types.clone()
+            s.settings.planning_center_service_type.clone()
+        };
+        let Some(service_type) = service_type else {
+            log::info!("No Planning Center service type chosen; not matching");
+            return Ok(None);
         };
         let endpoints = Endpoints::pco();
-        match Api::new(&endpoints, app_state).find_plan(&types, at).await {
+        match Api::new(&endpoints, app_state).find_plan(&service_type, at).await {
             Err(PcoError::NotSignedIn) => Ok(None),
             other => other.map_err(|e| e.to_string()),
         }

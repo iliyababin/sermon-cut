@@ -10,7 +10,7 @@ export const EDITABLE_SETTINGS = [
   "youtube_playlist_id",
   "auto_process",
   "auto_upload",
-  "planning_center_service_types",
+  "planning_center_service_type",
 ] as const satisfies readonly (keyof Settings & keyof SettingsPatch)[];
 
 /** What changed between the saved settings and the edited ones, as a patch.

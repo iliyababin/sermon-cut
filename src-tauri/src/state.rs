@@ -194,10 +194,11 @@ pub struct Settings {
     pub auto_upload: bool,
     #[serde(default)]
     pub planning_center_auth: Option<PlanningCenterAuth>,
-    /// The Planning Center service types recordings are matched against,
-    /// by id; empty means all of them.
+    /// The Planning Center service type recordings are matched against, by
+    /// id. One, so two services at the same time can't be confused; none
+    /// chosen means no matching.
     #[serde(default)]
-    pub planning_center_service_types: Vec<String>,
+    pub planning_center_service_type: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -220,7 +221,7 @@ impl std::fmt::Debug for Settings {
             .field("auto_process_since", &self.auto_process_since)
             .field("auto_upload", &self.auto_upload)
             .field("planning_center_auth", &self.planning_center_auth)
-            .field("planning_center_service_types", &self.planning_center_service_types)
+            .field("planning_center_service_type", &self.planning_center_service_type)
             .finish()
     }
 }
@@ -234,7 +235,7 @@ const LOGGED_SETTINGS: [&str; 8] = [
     "output_folder",
     "logo_path",
     "youtube_playlist_id",
-    "planning_center_service_types",
+    "planning_center_service_type",
 ];
 
 /// How many speakers `recent_preachers` keeps.
@@ -289,7 +290,7 @@ pub struct SettingsView {
     pub planning_center_status: &'static str,
     pub planning_center_organization: Option<String>,
     pub planning_center_user: Option<String>,
-    pub planning_center_service_types: Vec<String>,
+    pub planning_center_service_type: Option<String>,
 }
 
 impl std::fmt::Debug for SettingsView {
@@ -310,7 +311,7 @@ impl std::fmt::Debug for SettingsView {
             .field("planning_center_status", &self.planning_center_status)
             .field("planning_center_organization", &self.planning_center_organization)
             .field("planning_center_user", &self.planning_center_user)
-            .field("planning_center_service_types", &self.planning_center_service_types)
+            .field("planning_center_service_type", &self.planning_center_service_type)
             .finish()
     }
 }
@@ -339,7 +340,7 @@ pub struct SettingsPatch {
     #[serde(default)]
     pub auto_upload: Option<bool>,
     #[serde(default)]
-    pub planning_center_service_types: Option<Vec<String>>,
+    pub planning_center_service_type: Option<String>,
 }
 
 impl std::fmt::Debug for SettingsPatch {
@@ -353,7 +354,7 @@ impl std::fmt::Debug for SettingsPatch {
             .field("youtube_playlist_id", &self.youtube_playlist_id)
             .field("auto_process", &self.auto_process)
             .field("auto_upload", &self.auto_upload)
-            .field("planning_center_service_types", &self.planning_center_service_types)
+            .field("planning_center_service_type", &self.planning_center_service_type)
             .finish()
     }
 }
@@ -378,7 +379,7 @@ impl SettingsPatch {
             youtube_playlist_id: _,
             auto_process: _,
             auto_upload: _,
-            planning_center_service_types: _,
+            planning_center_service_type: _,
         } = self;
         let mut left = false;
         macro_rules! fields {
@@ -403,7 +404,7 @@ impl SettingsPatch {
             youtube_playlist_id,
             auto_process,
             auto_upload,
-            planning_center_service_types
+            planning_center_service_type
         );
         left
     }
@@ -448,7 +449,7 @@ impl Default for Settings {
             auto_process_since: None,
             auto_upload: true,
             planning_center_auth: None,
-            planning_center_service_types: Vec::new(),
+            planning_center_service_type: None,
         }
     }
 }
@@ -476,7 +477,7 @@ impl Settings {
             },
             planning_center_organization: self.planning_center_auth.as_ref().and_then(|a| a.organization_name.clone()),
             planning_center_user: self.planning_center_auth.as_ref().and_then(|a| a.user_name.clone()),
-            planning_center_service_types: self.planning_center_service_types.clone(),
+            planning_center_service_type: self.planning_center_service_type.clone(),
         }
     }
 
@@ -515,14 +516,10 @@ impl Settings {
         if let Some(on) = patch.auto_upload {
             self.auto_upload = on;
         }
-        if let Some(ids) = &patch.planning_center_service_types {
-            // Ids are PCO's numbers; anything else is dropped.
-            let mut seen = std::collections::HashSet::new();
-            self.planning_center_service_types = ids
-                .iter()
-                .map(|id| id.trim().to_string())
-                .filter(|id| !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()) && seen.insert(id.clone()))
-                .collect();
+        if let Some(id) = &patch.planning_center_service_type {
+            // Ids are PCO's numbers; anything else (or "") clears it.
+            self.planning_center_service_type =
+                optional(id).filter(|id| id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()));
         }
     }
 
@@ -1105,19 +1102,24 @@ mod tests {
             "download_quality": "best", "output_folder": "", "modal_api_url": "x", "modal_api_key": null,
         }))
         .unwrap();
-        assert!(old.auto_upload && old.planning_center_service_types.is_empty() && old.planning_center_auth.is_none());
+        assert!(old.auto_upload && old.planning_center_service_type.is_none() && old.planning_center_auth.is_none());
         let mut s = old;
         s.apply(&serde_json::from_value(serde_json::json!({ "auto_upload": false })).unwrap());
         assert!(!s.auto_upload && !s.view().auto_upload);
     }
 
     #[test]
-    fn service_types_are_kept_as_unique_ids() {
+    fn the_service_type_is_one_id_or_none() {
         let mut s = Settings::default();
-        s.apply(&serde_json::from_value(serde_json::json!({ "planning_center_service_types": ["11", " 12 ", "11", "", "../x", "1".repeat(30)] })).unwrap());
-        assert_eq!(s.planning_center_service_types, vec!["11", "12"]);
-        s.apply(&serde_json::from_value(serde_json::json!({ "planning_center_service_types": [] })).unwrap());
-        assert!(s.planning_center_service_types.is_empty());
+        let set = |s: &mut Settings, v: &str| s.apply(&serde_json::from_value(serde_json::json!({ "planning_center_service_type": v })).unwrap());
+        set(&mut s, " 12 ");
+        assert_eq!(s.planning_center_service_type.as_deref(), Some("12"));
+        assert_eq!(s.view().planning_center_service_type.as_deref(), Some("12"));
+        for bad in ["", "../x", &"1".repeat(30)] {
+            set(&mut s, "12");
+            set(&mut s, bad);
+            assert_eq!(s.planning_center_service_type, None, "{bad:?}");
+        }
     }
 
     #[test]

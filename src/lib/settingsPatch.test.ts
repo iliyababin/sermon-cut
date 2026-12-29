@@ -17,7 +17,7 @@ const saved: Settings = {
   planning_center_status: "signed_out",
   planning_center_organization: null,
   planning_center_user: null,
-  planning_center_service_types: [],
+  planning_center_service_type: null,
 };
 
 describe("settingsPatch", () => {
@@ -39,13 +39,13 @@ describe("settingsPatch", () => {
     expect(settingsPatch({ ...saved, auto_process: true }, saved)).toEqual({ auto_process: false });
   });
 
-  it("sends the chosen service types when the list changed", () => {
-    expect(settingsPatch(saved, { ...saved, planning_center_service_types: ["11"] })).toEqual({
-      planning_center_service_types: ["11"],
+  it("sends the chosen service type, and \"\" when it's cleared", () => {
+    expect(settingsPatch(saved, { ...saved, planning_center_service_type: "11" })).toEqual({
+      planning_center_service_type: "11",
     });
-    const chosen = { ...saved, planning_center_service_types: ["11", "12"] };
-    expect(settingsPatch(chosen, { ...chosen, planning_center_service_types: ["11", "12"] })).toEqual({});
-    expect(settingsPatch(chosen, { ...chosen, auto_upload: false })).toEqual({ auto_upload: false });
+    const chosen = { ...saved, planning_center_service_type: "11" };
+    expect(settingsPatch(chosen, { ...chosen })).toEqual({});
+    expect(settingsPatch(chosen, { ...chosen, planning_center_service_type: null })).toEqual({ planning_center_service_type: "" });
   });
 
   it("never sends app-owned fields", () => {

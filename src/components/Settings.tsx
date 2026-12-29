@@ -404,7 +404,13 @@ export function Settings() {
         />
 
         {/* Speakers */}
-        <SettingsSpeakers settings={settings} edit={edit} flushField={flushField} fieldErrors={fieldErrors} />
+        <SettingsSpeakers
+          settings={settings}
+          edit={edit}
+          flushField={flushField}
+          fieldErrors={fieldErrors}
+          planningCenterReady={settings.planning_center_status === "signed_in" && settings.planning_center_service_type !== null}
+        />
 
         {/* Planning Center */}
         <SettingsPlanningCenter

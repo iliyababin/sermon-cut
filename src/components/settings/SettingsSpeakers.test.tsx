@@ -1,13 +1,23 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { Settings } from "@/lib/types";
-import { SettingsSpeakers, speakerLines } from "./SettingsSpeakers";
 
-function show(names: string[]) {
+const invoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({ invoke: (cmd: string, args?: unknown) => invoke(cmd, args) }));
+
+import { mergeSpeakers, SettingsSpeakers, speakerLines } from "./SettingsSpeakers";
+
+function show(names: string[], planningCenterReady = false) {
   const edit = vi.fn();
   const flushField = vi.fn();
   const view = (list: string[]) => (
-    <SettingsSpeakers settings={{ recent_preachers: list } as Settings} edit={edit} flushField={flushField} fieldErrors={{}} />
+    <SettingsSpeakers
+      settings={{ recent_preachers: list } as Settings}
+      edit={edit}
+      flushField={flushField}
+      fieldErrors={{}}
+      planningCenterReady={planningCenterReady}
+    />
   );
   const { rerender } = render(view(names));
   return { edit, flushField, box: screen.getByLabelText("Speaker names") as HTMLTextAreaElement, rerender: (l: string[]) => rerender(view(l)) };
@@ -41,5 +51,29 @@ describe("the speakers list", () => {
     fireEvent.blur(box);
     rerender(["Guest", "Andy Ivantsov"]);
     expect(box.value).toBe("Guest\nAndy Ivantsov");
+  });
+
+  it("adds the names from Planning Center it doesn't have yet", async () => {
+    expect(mergeSpeakers(["Andy Ivantsov"], ["stan piddubnyy", "andy ivantsov", "Yan"])).toEqual({
+      list: ["Andy Ivantsov", "stan piddubnyy", "Yan"],
+      added: 2,
+    });
+    invoke.mockResolvedValue(["Stan Piddubnyy", "Andy Ivantsov"]);
+    const { edit } = show(["Andy Ivantsov"], true);
+    fireEvent.click(screen.getByText("Add speakers from Planning Center"));
+    await waitFor(() => expect(screen.getByText("Added 1 name from Planning Center.")).toBeTruthy());
+    expect(invoke).toHaveBeenCalledWith("planning_center_speakers", undefined);
+    expect(edit).toHaveBeenCalledWith("recent_preachers", ["Andy Ivantsov", "Stan Piddubnyy"], 0);
+  });
+
+  it("says when there's nothing new, and can't be used before Planning Center is set up", async () => {
+    invoke.mockResolvedValue(["Andy Ivantsov"]);
+    const { edit } = show(["Andy Ivantsov"], true);
+    fireEvent.click(screen.getByText("Add speakers from Planning Center"));
+    await waitFor(() => expect(screen.getByText("No new names in Planning Center.")).toBeTruthy());
+    expect(edit).not.toHaveBeenCalled();
+    cleanup();
+    show([], false);
+    expect((screen.getByText("Add speakers from Planning Center").closest("button") as HTMLButtonElement).disabled).toBe(true);
   });
 });

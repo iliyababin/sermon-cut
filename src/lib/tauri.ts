@@ -180,6 +180,12 @@ export async function getAppFolders(): Promise<{ settings: string; tools: string
   return invoke("get_app_folders");
 }
 
+/** Who preaches at the chosen Planning Center service: the main sermon's
+ * roster and who was scheduled for it lately, most often first. */
+export async function planningCenterSpeakers(): Promise<string[]> {
+  return invoke("planning_center_speakers");
+}
+
 /** Show the app's log folder in Finder. */
 export async function openLogFolder(): Promise<void> {
   return invoke("open_log_folder");

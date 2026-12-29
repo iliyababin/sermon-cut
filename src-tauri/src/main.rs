@@ -288,6 +288,7 @@ fn main() {
             commands::planning_center_sign_in,
             commands::planning_center_sign_out,
             commands::planning_center_service_types,
+            commands::planning_center_speakers,
             library::commands::get_library,
             library::commands::rescan_library,
             library::commands::get_storage,

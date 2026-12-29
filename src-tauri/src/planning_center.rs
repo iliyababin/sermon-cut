@@ -553,6 +553,35 @@ impl<'a> Api<'a> {
         Ok(service_times_in(&self.get(&path).await?, service_type))
     }
 
+    /// Who preaches at `service_type_id`, for the speakers list (see
+    /// `rank_speakers`): the roster of its main-sermon positions and who
+    /// was scheduled in them in its last SPEAKER_HISTORY_PLANS plans.
+    pub async fn speakers_list(&self, service_type_id: &str) -> Result<Vec<String>, PcoError> {
+        let base = format!("/services/v2/service_types/{}", urlencoding::encode(service_type_id));
+        let positions = self.get(&format!("{}/team_positions?per_page=100", base)).await?;
+        let mut roster = Vec::new();
+        for position in resources(&positions["data"]) {
+            let (Some(id), Some(name)) = (position["id"].as_str(), position["attributes"]["name"].as_str()) else { continue };
+            if main_sermon_rank(name).is_none() {
+                continue;
+            }
+            let reply = self
+                .get(&format!("{}/team_positions/{}/person_team_position_assignments?per_page=100&include=person", base, urlencoding::encode(id)))
+                .await?;
+            roster.extend(resources(&reply["included"]).filter(|r| r["type"] == "Person").filter_map(person_name));
+        }
+        let plans = self.get(&format!("{}/plans?filter=past&order=-sort_date&per_page={}", base, SPEAKER_HISTORY_PLANS)).await?;
+        let mut scheduled = Vec::new();
+        for plan in resources(&plans["data"]) {
+            let Some(id) = plan["id"].as_str() else { continue };
+            let people = self.get(&format!("{}/plans/{}/team_members?per_page=100", base, urlencoding::encode(id))).await?;
+            scheduled.extend(speakers(&people).into_iter().filter(|(position, _)| main_sermon_rank(position).is_some()).map(|(_, name)| name));
+        }
+        let list = rank_speakers(&roster, &scheduled);
+        log::info!("Planning Center speakers: {} on the roster, {} scheduled, {} names", roster.len(), scheduled.len(), list.len());
+        Ok(list)
+    }
+
     /// The plan whose service `at` falls in (see `pick_service`), with its
     /// context for the AI. None when no plan's service window holds it.
     pub async fn find_plan(&self, service_type_id: &str, at: DateTime<FixedOffset>) -> Result<Option<PlanMatch>, PcoError> {
@@ -755,13 +784,60 @@ pub fn speakers(reply: &serde_json::Value) -> Vec<(String, String)> {
 /// Sermon", then "Preacher", ...). Short talks ("Short Word") never count.
 /// None when nobody is scheduled for one; the AI then reads the items.
 pub fn main_speaker(speakers: &[(String, String)]) -> Option<String> {
-    const MAIN: [&str; 6] = ["main sermon", "preach", "проповед", "sermon", "speaker", "message"];
-    let candidates: Vec<(String, &String)> = speakers
+    speakers
         .iter()
-        .map(|(position, name)| (position.to_lowercase(), name))
-        .filter(|(position, _)| !position.contains("short"))
-        .collect();
-    MAIN.iter().find_map(|kind| candidates.iter().find(|(position, _)| position.contains(kind)).map(|(_, name)| (*name).clone()))
+        .enumerate()
+        .filter_map(|(i, (position, name))| main_sermon_rank(position).map(|rank| ((rank, i), name)))
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, name)| name.clone())
+}
+
+/// How surely a team position is the main sermon's: 0 for "Main Sermon",
+/// then "Preacher", "Проповедь", "Sermon", "Speaker", "Message". None for
+/// any other position, and for short talks ("Short Word", "Short Sermon").
+pub fn main_sermon_rank(position: &str) -> Option<usize> {
+    const MAIN: [&str; 6] = ["main sermon", "preach", "проповед", "sermon", "speaker", "message"];
+    let p = position.to_lowercase();
+    if p.contains("short") {
+        return None;
+    }
+    MAIN.iter().position(|kind| p.contains(kind))
+}
+
+/// How many past plans `Api::speakers_list` reads.
+const SPEAKER_HISTORY_PLANS: usize = 30;
+
+/// The speakers list from Planning Center: those scheduled for the main
+/// sermon in recent plans, most often first, then the rest of the
+/// positions' roster by name. Names are unique ignoring case.
+pub fn rank_speakers(roster: &[String], scheduled: &[String]) -> Vec<String> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for name in scheduled {
+        match counts.iter_mut().find(|(n, _)| n.to_lowercase() == name.to_lowercase()) {
+            Some((_, c)) => *c += 1,
+            None => counts.push((name.clone(), 1)),
+        }
+    }
+    // Most often first; the earlier plan (they come newest first) breaks a tie.
+    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut out: Vec<String> = counts.into_iter().map(|(n, _)| n).collect();
+    let mut rest: Vec<&String> = roster.iter().filter(|r| !out.iter().any(|n| n.to_lowercase() == r.to_lowercase())).collect();
+    rest.sort_by_key(|r| r.to_lowercase());
+    for r in rest {
+        if !out.iter().any(|n| n.to_lowercase() == r.to_lowercase()) {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
+/// A person's name in an `include=person` reply.
+fn person_name(person: &serde_json::Value) -> Option<String> {
+    let a = &person["attributes"];
+    text(&a["full_name"]).or_else(|| {
+        let name = format!("{} {}", a["first_name"].as_str().unwrap_or(""), a["last_name"].as_str().unwrap_or(""));
+        text(&serde_json::Value::String(name))
+    })
 }
 
 /// Whether the plan has a sermon: someone is down for it in the team (see
@@ -1471,6 +1547,53 @@ mod tests {
             {"type":"PlanPerson","attributes":{"name":"Declined","team_position_name":"Main Sermon","status":"D"}},
             {"type":"PlanPerson","attributes":{"name":"Stand In","team_position_name":"Preacher","status":"U"}}]}));
         assert_eq!(main_speaker(&people).as_deref(), Some("Stand In"));
+    }
+
+    #[test]
+    fn speakers_scheduled_most_come_first_then_the_roster() {
+        let v = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let scheduled = v(&["Stan Piddubnyy", "Andy Ivantsov", "stan piddubnyy", "Guest Speaker", "Andy Ivantsov", "Stan Piddubnyy"]);
+        let roster = v(&["Yan Rudnitskiy", "Andy Ivantsov", "Aleksey Shkarin"]);
+        assert_eq!(
+            rank_speakers(&roster, &scheduled),
+            v(&["Stan Piddubnyy", "Andy Ivantsov", "Guest Speaker", "Aleksey Shkarin", "Yan Rudnitskiy"])
+        );
+        assert!(rank_speakers(&[], &[]).is_empty());
+        assert_eq!(main_sermon_rank("Main Sermon"), Some(0));
+        assert_eq!(main_sermon_rank("Short Word"), None);
+        assert_eq!(main_sermon_rank("Drums"), None);
+    }
+
+    #[tokio::test]
+    async fn the_speakers_list_reads_the_roster_and_recent_plans() {
+        let mock = Mock::start().await;
+        mock.route(
+            "/services/v2/service_types/11/team_positions?",
+            200,
+            r#"{"data":[{"type":"TeamPosition","id":"5","attributes":{"name":"Main Sermon"}},{"type":"TeamPosition","id":"6","attributes":{"name":"Short Word"}},{"type":"TeamPosition","id":"7","attributes":{"name":"Drums"}}]}"#,
+        );
+        mock.route(
+            "/services/v2/service_types/11/team_positions/5/person_team_position_assignments",
+            200,
+            r#"{"data":[{"type":"PersonTeamPositionAssignment","id":"1"}],"included":[{"type":"Person","id":"p1","attributes":{"full_name":"Yan Rudnitskiy"}},{"type":"Person","id":"p2","attributes":{"first_name":"Peter","last_name":"Sample"}}]}"#,
+        );
+        mock.route("/services/v2/service_types/11/plans?", 200, r#"{"data":[{"type":"Plan","id":"9001"},{"type":"Plan","id":"9002"}]}"#);
+        mock.route("/services/v2/service_types/11/plans/9001/team_members", 200, PEOPLE);
+        mock.route(
+            "/services/v2/service_types/11/plans/9002/team_members",
+            200,
+            r#"{"data":[{"type":"PlanPerson","id":"9","attributes":{"name":"Peter Sample","team_position_name":"Main Sermon","status":"C"}}]}"#,
+        );
+        let state = signed_in(Some("pco-access-old-0005"), Utc::now().timestamp() + 3600);
+        let e = mock.endpoints();
+        let lock = tokio::sync::Mutex::new(());
+        let api = Api { endpoints: &e, state: &state, refresh_lock: &lock };
+        // Peter twice in "Main Sermon"; Olga's "Слово" and the drummer don't
+        // count, nor the declined speaker; Yan is on the roster only.
+        assert_eq!(api.speakers_list("11").await.unwrap(), vec!["Peter Sample", "Yan Rudnitskiy"]);
+        let paths: Vec<String> = mock.seen().into_iter().map(|s| s.path).collect();
+        assert!(!paths.iter().any(|p| p.contains("/team_positions/6/") || p.contains("/team_positions/7/")), "{paths:?}");
+        assert!(paths.iter().any(|p| p.contains("plans?filter=past&order=-sort_date&per_page=30")), "{paths:?}");
     }
 
     #[test]

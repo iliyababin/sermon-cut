@@ -658,6 +658,22 @@ pub async fn planning_center_service_types(state: State<'_, AppStateHandle>) -> 
         .map_err(|e| e.user_message())
 }
 
+/// Who preaches at the chosen service, from Planning Center, for the
+/// speakers list (see `Api::speakers_list`).
+#[tauri::command]
+pub async fn planning_center_speakers(state: State<'_, AppStateHandle>) -> Result<Vec<String>, String> {
+    let service_type = state.lock().await.settings.planning_center_service_type.clone();
+    let Some(service_type) = service_type else {
+        return Err("Choose your service under Settings → Planning Center first.".into());
+    };
+    let endpoints = crate::planning_center::Endpoints::pco();
+    crate::planning_center::Api::new(&endpoints, &state)
+        .speakers_list(&service_type)
+        .await
+        .inspect_err(|e| log::warn!("Getting the speakers from Planning Center failed: {}", e))
+        .map_err(|e| e.user_message())
+}
+
 const STANDALONE_DIR: &str = "standalone-thumbnails";
 
 /// Working folder for the standalone Thumbnail tab, in the app's data folder

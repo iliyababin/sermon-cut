@@ -176,8 +176,9 @@ pub struct Settings {
     /// only an upload changes it.
     #[serde(default = "default_upload_privacy")]
     pub upload_privacy: String,
-    /// Speakers named on the review screen, most recent first. Server-owned:
-    /// only saving a review changes it.
+    /// The speakers the review offers, most recently used first: each saved
+    /// review's speaker goes to the front, and the list can be edited (or
+    /// pasted) in Settings.
     #[serde(default)]
     pub recent_preachers: Vec<String>,
     /// Process new videos as soon as they appear in the library folder.
@@ -238,8 +239,23 @@ const LOGGED_SETTINGS: [&str; 8] = [
     "planning_center_service_type",
 ];
 
-/// How many speakers `recent_preachers` keeps.
-pub const MAX_RECENT_PREACHERS: usize = 10;
+/// How many speakers `recent_preachers` keeps: room for a church's whole
+/// list, pasted in Settings.
+pub const MAX_RECENT_PREACHERS: usize = 100;
+/// A longer line in a pasted list isn't a name.
+const MAX_PREACHER_NAME: usize = 100;
+
+/// A speakers list as edited in Settings: names trimmed, blank lines and
+/// repeats (ignoring case) dropped, in the order given.
+pub fn clean_preachers(names: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    names
+        .iter()
+        .map(|n| n.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|n| !n.is_empty() && n.chars().count() <= MAX_PREACHER_NAME && seen.insert(n.to_lowercase()))
+        .take(MAX_RECENT_PREACHERS)
+        .collect()
+}
 
 /// Put `name` first in `list` (unique ignoring case, at most
 /// MAX_RECENT_PREACHERS). `replacing` is a name this same video added
@@ -341,6 +357,9 @@ pub struct SettingsPatch {
     pub auto_upload: Option<bool>,
     #[serde(default)]
     pub planning_center_service_type: Option<String>,
+    /// The speakers offered in the review, as edited in Settings.
+    #[serde(default)]
+    pub recent_preachers: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for SettingsPatch {
@@ -355,6 +374,7 @@ impl std::fmt::Debug for SettingsPatch {
             .field("auto_process", &self.auto_process)
             .field("auto_upload", &self.auto_upload)
             .field("planning_center_service_type", &self.planning_center_service_type)
+            .field("recent_preachers", &self.recent_preachers.as_ref().map(Vec::len))
             .finish()
     }
 }
@@ -380,6 +400,7 @@ impl SettingsPatch {
             auto_process: _,
             auto_upload: _,
             planning_center_service_type: _,
+            recent_preachers: _,
         } = self;
         let mut left = false;
         macro_rules! fields {
@@ -404,7 +425,8 @@ impl SettingsPatch {
             youtube_playlist_id,
             auto_process,
             auto_upload,
-            planning_center_service_type
+            planning_center_service_type,
+            recent_preachers
         );
         left
     }
@@ -515,6 +537,9 @@ impl Settings {
         }
         if let Some(on) = patch.auto_upload {
             self.auto_upload = on;
+        }
+        if let Some(names) = &patch.recent_preachers {
+            self.recent_preachers = clean_preachers(names);
         }
         if let Some(id) = &patch.planning_center_service_type {
             // Ids are PCO's numbers; anything else (or "") clears it.
@@ -903,7 +928,7 @@ mod tests {
 
     #[test]
     fn patch_rejects_server_owned_fields() {
-        for field in ["youtube_auth", "upload_privacy", "recent_preachers", "auto_process_since", "planning_center_auth"] {
+        for field in ["youtube_auth", "upload_privacy", "auto_process_since", "planning_center_auth"] {
             let json = serde_json::json!({ field: null });
             assert!(serde_json::from_value::<SettingsPatch>(json).is_err(), "{field}");
         }
@@ -921,12 +946,12 @@ mod tests {
     #[test]
     fn recent_preachers_are_unique_capped_and_newest_first() {
         let mut list = Vec::new();
-        for i in 0..12 {
+        for i in 0..MAX_RECENT_PREACHERS + 2 {
             assert!(remember_preacher(&mut list, &format!("Pastor {i}"), None));
         }
         assert_eq!(list.len(), MAX_RECENT_PREACHERS);
-        assert_eq!(list[0], "Pastor 11");
-        assert_eq!(list[9], "Pastor 2");
+        assert_eq!(list[0], format!("Pastor {}", MAX_RECENT_PREACHERS + 1));
+        assert_eq!(list[MAX_RECENT_PREACHERS - 1], "Pastor 2");
         // Same name, other case: moved to the front, not added twice.
         assert!(remember_preacher(&mut list, "  pastor 5 ", None));
         assert_eq!(list[0], "pastor 5");
@@ -934,6 +959,22 @@ mod tests {
         assert_eq!(list.len(), MAX_RECENT_PREACHERS);
         assert!(!remember_preacher(&mut list, "pastor 5", None));
         assert!(!remember_preacher(&mut list, "   ", None));
+    }
+
+    #[test]
+    fn a_pasted_speakers_list_is_cleaned_and_kept_in_order() {
+        let mut s = Settings::default();
+        let pasted = ["  Stan   Piddubnyy ", "", "Andy Ivantsov", "stan piddubnyy", "Иван Петров", &"x".repeat(101)];
+        s.apply(&serde_json::from_value(serde_json::json!({ "recent_preachers": pasted })).unwrap());
+        assert_eq!(s.recent_preachers, vec!["Stan Piddubnyy", "Andy Ivantsov", "Иван Петров"]);
+        assert_eq!(s.view().recent_preachers, s.recent_preachers);
+        let many: Vec<String> = (0..150).map(|i| format!("Speaker {i}")).collect();
+        assert_eq!(clean_preachers(&many).len(), MAX_RECENT_PREACHERS);
+        // A review's speaker still goes to the front, the pasted ones kept.
+        remember_preacher(&mut s.recent_preachers, "Guest", None);
+        assert_eq!(s.recent_preachers, vec!["Guest", "Stan Piddubnyy", "Andy Ivantsov", "Иван Петров"]);
+        s.apply(&serde_json::from_value(serde_json::json!({ "recent_preachers": [] })).unwrap());
+        assert!(s.recent_preachers.is_empty());
     }
 
     #[test]

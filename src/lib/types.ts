@@ -302,6 +302,7 @@ export interface SettingsPatch {
   auto_process?: boolean;
   auto_upload?: boolean;
   planning_center_service_type?: string;
+  recent_preachers?: string[];
 }
 
 export interface PlaylistInfo {

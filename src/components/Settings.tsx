@@ -24,6 +24,7 @@ import type { Field } from "./settings/fields";
 import { SettingsLibrary } from "./settings/SettingsLibrary";
 import { SettingsThumbnail } from "./settings/SettingsThumbnail";
 import { SettingsYouTube } from "./settings/SettingsYouTube";
+import { SettingsSpeakers } from "./settings/SettingsSpeakers";
 import { SettingsPlanningCenter } from "./settings/SettingsPlanningCenter";
 import { SettingsProcessing } from "./settings/SettingsProcessing";
 import { SettingsApplication } from "./settings/SettingsApplication";
@@ -401,6 +402,9 @@ export function Settings() {
           playlistsError={playlistsError}
           loadPlaylists={loadPlaylists}
         />
+
+        {/* Speakers */}
+        <SettingsSpeakers settings={settings} edit={edit} flushField={flushField} fieldErrors={fieldErrors} />
 
         {/* Planning Center */}
         <SettingsPlanningCenter

@@ -11,6 +11,7 @@ export const EDITABLE_SETTINGS = [
   "auto_process",
   "auto_upload",
   "planning_center_service_type",
+  "recent_preachers",
 ] as const satisfies readonly (keyof Settings & keyof SettingsPatch)[];
 
 /** What changed between the saved settings and the edited ones, as a patch.

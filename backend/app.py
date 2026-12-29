@@ -17,9 +17,11 @@ preemption lost the request: there was no stored input to rerun.)
 Needs one workspace secret named `openrouter-api-key`:
 
     OPENROUTER_API_KEY   (required)  your OpenRouter key
-    ANALYSIS_MODELS      (optional)  comma-separated, tried in order for each
-                                     call; defaults to Claude Haiku 5.5, then
-                                     Sonnet 5.5 (ANALYSIS_MODEL is no longer read)
+    FIND_MODELS          (optional)  comma-separated, tried in order to find the
+                                     sermon; defaults to Sonnet 5.5, then Haiku 5.5
+    WRITE_MODELS         (optional)  the same for writing about it; defaults to
+                                     Haiku 5.5, then Sonnet 5.5
+                                     (ANALYSIS_MODEL is no longer read)
     WHISPER_MODEL        (optional)  defaults to large-v3-turbo
     API_TOKEN            (optional)  if set, callers must send
                                      `Authorization: Bearer <token>`
@@ -117,10 +119,14 @@ teaching segment; it is usually in the SECOND HALF of the service.
 
 The sermon:
 - STARTS when the main speaker begins teaching (usually with scripture or "today we're talking about...")
-- ENDS when they say "let's pray" or "amen" or worship music starts
+- ENDS when the preacher's own closing prayer finishes ("Amen", "in Jesus' name", "in the name of
+  the Father..."); if they don't pray, at their last words
+- ENDS BEFORE the first music break after the teaching (marked "[… with little or no speech,
+  probably music …]"). Anything after that break is never part of the sermon, even if it sounds
+  like the same prayer going on: it is another person's prayer, the blessing, or announcements
 
 Return JSON:
-- sermon_found: true, sermon_start and sermon_end as ABSOLUTE TRANSCRIPT TIMESTAMPS without brackets (e.g. "58:10", "1:26:02"),
+- sermon_found: true, sermon_start and sermon_end as ABSOLUTE TRANSCRIPT TIMESTAMPS as H:MM:SS without brackets (e.g. "0:58:10", "1:26:02"),
   preacher: the main sermon's speaker (full name from the plan when there is one, spelled as there,
   else as said in the transcript, else null), reason: one or two sentences on why this talk
 - If there is NO sermon: sermon_found false, the rest null, and reason says why
@@ -137,16 +143,19 @@ The sermon runs from {start} to {end}. Preacher: {preacher}.
 Your tasks:
 1. A catchy YouTube title (3-7 words) - punchy, clickable (unless the plan gives the title)
 2. Exactly 3 sentences for the description - start with a rhetorical question that hooks the reader, then describe the themes naturally in an inviting tone
-3. 3-6 chapters as [timestamp, title] pairs, using the ABSOLUTE TIMESTAMPS from the transcript below without brackets, all between {start} and {end}; the first at {start}
+3. 3-6 chapters as [timestamp, title] pairs, using the ABSOLUTE TIMESTAMPS from the transcript below as H:MM:SS without brackets, all between {start} and {end}; the first at {start}
 
 Return JSON: {{"title": "...", "description": "...", "chapters": [["{start}", "Intro"], ...]}}
 
 SERMON TRANSCRIPT:
 {transcript}"""
 
-# Tried in order for each call: the next one when an answer is missing or
-# doesn't make sense (see analysis.first_usable).
-DEFAULT_ANALYSIS_MODELS = "anthropic/claude-haiku-5.5,anthropic/claude-sonnet-5.5"
+# Tried in order: the next one when an answer is missing or doesn't make
+# sense (see analysis.first_usable). Finding the sermon is the hard part and
+# gets Sonnet (Haiku picked the wrong talk with these rules); writing about
+# it is easy and gets Haiku.
+DEFAULT_FIND_MODELS = "anthropic/claude-sonnet-5.5,anthropic/claude-haiku-5.5"
+DEFAULT_WRITE_MODELS = "anthropic/claude-haiku-5.5,anthropic/claude-sonnet-5.5"
 
 CORS = {"Access-Control-Allow-Origin": "*"}
 
@@ -203,9 +212,8 @@ def transcribe(audio_path: str):
     return segments, full_text
 
 
-def analysis_models():
-    raw = os.environ.get("ANALYSIS_MODELS", DEFAULT_ANALYSIS_MODELS)
-    return [m.strip() for m in raw.split(",") if m.strip()]
+def models_from(name: str, default: str):
+    return [m.strip() for m in os.environ.get(name, default).split(",") if m.strip()]
 
 
 def ask_model(model: str, prompt: str, schema: dict) -> dict:
@@ -229,10 +237,12 @@ def ask_model(model: str, prompt: str, schema: dict) -> dict:
 def analyze(segments: list, plan_context=None) -> dict:
     """Find the sermon, then write about it, with the church's service plan
     when the app sent one. Returns the raw analysis dict."""
-    models = analysis_models()
-    print(f"[INFO] Analyzing transcript with {', '.join(models)}...")
+    find_models = models_from("FIND_MODELS", DEFAULT_FIND_MODELS)
+    write_models = models_from("WRITE_MODELS", DEFAULT_WRITE_MODELS)
+    print(f"[INFO] Analyzing transcript: find with {', '.join(find_models)}; "
+          f"write with {', '.join(write_models)}")
     return analyze_in_two_steps(segments, plan_context, ask_model,
-                                FIND_PROMPT, WRITE_PROMPT, models)
+                                FIND_PROMPT, WRITE_PROMPT, find_models, write_models)
 
 
 @app.function(

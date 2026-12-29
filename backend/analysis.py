@@ -10,20 +10,33 @@ import traceback
 
 
 def format_timestamp(seconds) -> str:
-    """MM:SS below an hour, H:MM:SS from 60 minutes on."""
+    """Always H:MM:SS. (With MM:SS below an hour, models sometimes dropped
+    the hour from later times: "36:54" for 1:36:54.)"""
     total = max(0, int(seconds))
     hours, rest = divmod(total, 3600)
     minutes, secs = divmod(rest, 60)
-    if hours:
-        return f"{hours}:{minutes:02d}:{secs:02d}"
-    return f"{minutes:02d}:{secs:02d}"
+    return f"{hours}:{minutes:02d}:{secs:02d}"
+
+
+# Speech runs at about 2.5 words a second. A segment that lasts this much
+# longer than its words take (Whisper stretches one over music) gets a
+# marker, so the model can see the music it can't hear.
+WORDS_PER_SECOND = 2.5
+QUIET_SECONDS = 30
 
 
 def format_transcript(segments) -> str:
-    """One `[timestamp] text` line per segment, for the LLM prompt."""
-    return "".join(
-        f"[{format_timestamp(s['start'])}] {s['text']}\n" for s in segments
-    )
+    """One `[timestamp] text` line per segment, for the LLM prompt, and a
+    marker line where there is a long stretch with little or no speech."""
+    quiet = dict(quiet_stretches(segments))
+    lines = []
+    for s in segments:
+        lines.append(f"[{format_timestamp(s['start'])}] {s['text']}\n")
+        at = s["start"] + len(s["text"].split()) / WORDS_PER_SECOND
+        if at in quiet:
+            lines.append(f"[{format_timestamp(at)}] [… about {round(quiet[at] / 60) or 1} min "
+                         "with little or no speech, probably music …]\n")
+    return "".join(lines)
 
 
 def parse_time_to_seconds(time_str):
@@ -234,6 +247,36 @@ MIN_SERMON_SECONDS = 5 * 60
 CHAPTER_SLACK_SECONDS = 30
 
 
+# A stretch with little speech this long, in the last part of the sermon,
+# is the music after it: the cut ends there. (Models read on past it into
+# another person's prayer.)
+END_BREAK_SECONDS = 60
+END_BREAK_FROM = 2 / 3
+
+
+def quiet_stretches(segments):
+    """(start, seconds) of each stretch with little or no speech, as marked
+    by format_transcript."""
+    out = []
+    for i, s in enumerate(segments):
+        next_start = segments[i + 1]["start"] if i + 1 < len(segments) else s.get("end", s["start"])
+        spoken = len(s["text"].split()) / WORDS_PER_SECOND
+        quiet = next_start - s["start"] - spoken
+        if quiet > QUIET_SECONDS:
+            out.append((s["start"] + spoken, quiet))
+    return out
+
+
+def end_before_music(segments, start: int, end: int) -> int:
+    """`end`, or the start of the first long quiet stretch in the last part
+    of the sermon when there is one."""
+    from_ = start + (end - start) * END_BREAK_FROM
+    for at, seconds in quiet_stretches(segments):
+        if seconds >= END_BREAK_SECONDS and from_ <= at < end:
+            return int(at) + 1
+    return end
+
+
 def find_problem(found: dict, duration: float):
     """Why a find answer can't be used, or None. A "no sermon" answer is
     usable (it is checked with the fallback model by the caller)."""
@@ -309,16 +352,18 @@ def first_usable(ask, models, prompt, schema, problem_of, step: str):
     raise ValueError(f"No usable {step} answer: {last}")
 
 
-def analyze_in_two_steps(segments, plan_context, ask, find_template, write_template, models):
+def analyze_in_two_steps(segments, plan_context, ask, find_template, write_template,
+                         find_models, write_models=None):
     """Find the sermon (whole transcript, plan), then write its title,
     description and chapters (the sermon's transcript only, plan). `ask`
-    is `(model, prompt, schema) -> dict`; `models` are tried in order.
+    is `(model, prompt, schema) -> dict`; each call tries its models in
+    order (`write_models` defaults to `find_models`).
     Returns one analysis dict in the shape `shape_analysis` reads. A failed
     write keeps the cut: title, description and chapters are then null."""
     duration = segments[-1]["end"] if segments else 0
     find_prompt = build_prompt(find_template, FIND_PLAN_SECTION, plan_context,
                                transcript=format_transcript(segments))
-    found, find_model = first_usable(ask, models, find_prompt, FIND_SCHEMA,
+    found, find_model = first_usable(ask, find_models, find_prompt, FIND_SCHEMA,
                                      lambda a: find_problem(a, duration), "find")
     print(f"[INFO] Found the sermon with {find_model}")
     if found.get("sermon_found") is False:
@@ -326,6 +371,12 @@ def analyze_in_two_steps(segments, plan_context, ask, find_template, write_templ
 
     start = parse_time_to_seconds(found["sermon_start"])
     end = parse_time_to_seconds(found["sermon_end"])
+    clipped = end_before_music(segments, start, end)
+    if clipped != end:
+        print(f"[INFO] Ending the sermon at the music at {format_timestamp(clipped)}, "
+              f"not {format_timestamp(end)}")
+        end = clipped
+        found = {**found, "sermon_end": format_timestamp(end)}
     preacher = found.get("preacher") if isinstance(found.get("preacher"), str) else None
     write_prompt = build_prompt(
         write_template, WRITE_PLAN_SECTION, plan_context,
@@ -334,7 +385,7 @@ def analyze_in_two_steps(segments, plan_context, ask, find_template, write_templ
         transcript=format_transcript(sermon_segments(segments, start, end)))
     analysis = {**found, "title": None, "description": None, "chapters": None}
     try:
-        written, write_model = first_usable(ask, models, write_prompt, WRITE_SCHEMA,
+        written, write_model = first_usable(ask, write_models or find_models, write_prompt, WRITE_SCHEMA,
                                             write_problem, "write")
     except ValueError as e:
         print(f"[WARN] Keeping the cut without a title: {e}")

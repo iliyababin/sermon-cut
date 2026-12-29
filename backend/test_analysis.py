@@ -22,6 +22,7 @@ from analysis import (  # noqa: E402
     build_prompt,
     build_response,
     chapters_within,
+    end_before_music,
     find_problem,
     clean_plan_context,
     declared_length,
@@ -70,8 +71,9 @@ class ParseAnalysisTests(unittest.TestCase):
 
 class FormatTests(unittest.TestCase):
     def test_under_an_hour(self):
-        self.assertEqual(format_timestamp(0), "00:00")
-        self.assertEqual(format_timestamp(59 * 60 + 59.9), "59:59")
+        # Always with the hour: models dropped it from later times otherwise.
+        self.assertEqual(format_timestamp(0), "0:00:00")
+        self.assertEqual(format_timestamp(59 * 60 + 59.9), "0:59:59")
 
     def test_past_an_hour(self):
         self.assertEqual(format_timestamp(75 * 60), "1:15:00")
@@ -80,10 +82,35 @@ class FormatTests(unittest.TestCase):
 
     def test_transcript_lines(self):
         out = format_transcript([
-            {"start": 65.4, "text": " Hello"},
-            {"start": 75 * 60, "text": " Later"},
+            {"start": 65.4, "end": 66.0, "text": " Hello"},
+            {"start": 66.5, "end": 67.5, "text": " Later on"},
         ])
-        self.assertEqual(out, "[01:05]  Hello\n[1:15:00]  Later\n")
+        self.assertEqual(out, "[0:01:05]  Hello\n[0:01:06]  Later on\n")
+
+    def test_long_stretches_with_little_speech_are_marked(self):
+        # Whisper stretched one segment over three minutes of music, the way
+        # it does at the end of a sermon.
+        out = format_transcript([
+            {"start": 5545.0, "end": 5548.0, "text": " we entrust our lives into your hands"},
+            {"start": 5548.0, "end": 5721.0, "text": " Heavenly Father"},
+            {"start": 5721.0, "end": 5722.0, "text": " God we give you all the glory"},
+        ])
+        self.assertEqual(out.splitlines(), [
+            "[1:32:25]  we entrust our lives into your hands",
+            "[1:32:28]  Heavenly Father",
+            "[1:32:28] [… about 3 min with little or no speech, probably music …]",
+            "[1:35:21]  God we give you all the glory",
+        ])
+
+    def test_steady_speech_and_short_pauses_are_not_marked(self):
+        words = " ".join(["word"] * 75)  # 30 s of speech in a 40 s segment
+        out = format_transcript([
+            {"start": 0.0, "end": 40.0, "text": words},
+            {"start": 40.0, "end": 41.0, "text": " next"},
+            {"start": 65.0, "end": 66.0, "text": " after a 24 s pause"},
+        ])
+        self.assertNotIn("little or no speech", out)
+        self.assertEqual(len(out.splitlines()), 3)
 
     def test_round_trip(self):
         for s in [0, 59, 3599, 3600, 4500, 7322]:
@@ -321,6 +348,11 @@ class TwoStepTests(unittest.TestCase):
         self.assertEqual([(m, s) for m, s, _ in calls][-2:], [("fast", "write"), ("strong", "write")])
         self.assertEqual(analysis["title"], "Strong")
 
+    def test_each_call_has_its_own_models(self):
+        fake = FakeModels({("strong", "find"): FOUND, ("fast", "write"): WRITTEN})
+        quietly(analyze_in_two_steps, service(), None, fake, self.FIND_T, self.WRITE_T, ["strong"], ["fast"])
+        self.assertEqual([(m, s) for m, s, _ in fake.calls], [("strong", "find"), ("fast", "write")])
+
     def test_a_failed_write_keeps_the_cut(self):
         analysis, _ = self.run_steps({("fast", "find"): FOUND})
         sa = build_response(SEGMENTS, "t", analysis)["sermon_analysis"]
@@ -334,6 +366,25 @@ class TwoStepTests(unittest.TestCase):
         self.assertEqual(parse_time_to_seconds(" [1:26:02] "), 5162)
         self.assertIsNone(find_problem({**FOUND, "sermon_start": "[1:00:00]", "sermon_end": "[1:30:00]"}, 6000))
         self.assertEqual(chapters_within([["[1:00:00]", "Intro"]], 3600, 5400), [["[1:00:00]", "Intro"]])
+
+    def test_the_cut_ends_at_music_late_in_the_sermon(self):
+        # The sermon runs 1:00:00-1:30:00 by the model; three minutes of music
+        # start at 1:25:00 and someone else prays after it.
+        segs = service(85) + [{"start": 85 * 60.0, "end": 88 * 60.0, "text": " Amen"}] + \
+            [{"start": m * 60.0, "end": m * 60.0 + 59, "text": f" line {m}"} for m in range(88, 100)]
+        self.assertEqual(end_before_music(segs, 3600, 5400), 85 * 60 + 1)
+        fake = FakeModels({("a", "find"): FOUND, ("a", "write"): WRITTEN})
+        analysis = quietly(analyze_in_two_steps, segs, None, fake, self.FIND_T, self.WRITE_T, ["a"])
+        self.assertEqual(analysis["sermon_end"], "1:25:01")
+        self.assertTrue(fake.calls[1][2].startswith("write 1:00:00-1:25:01"))
+
+    def test_music_early_in_the_sermon_or_short_pauses_do_not_end_it(self):
+        segs = service(70) + [{"start": 70 * 60.0, "end": 72 * 60.0, "text": " video"}] + \
+            [{"start": m * 60.0, "end": m * 60.0 + 59, "text": f" line {m}"} for m in range(72, 100)]
+        self.assertEqual(end_before_music(segs, 3600, 5400), 5400)  # at 1:10, in the first third
+        segs = service(85) + [{"start": 85 * 60.0, "end": 85 * 60.0 + 50, "text": " Amen"}] + \
+            [{"start": m * 60.0 + 50, "end": m * 60.0 + 59, "text": f" line {m}"} for m in range(85, 100)]
+        self.assertEqual(end_before_music(segs, 3600, 5400), 5400)  # under a minute
 
     def test_find_problems(self):
         self.assertIsNone(find_problem(FOUND, 6000))

@@ -29,6 +29,16 @@ describe("the review's speaker", () => {
     expect(initialPreacher({ ...video, plan }, ["Recent"])).toEqual({ preacher: "Peter Sample", source: "plan" });
   });
 
+  it("is the one the plan's team has down for the main sermon, ahead of the AI's", () => {
+    const video = { title: "a", review: { title: null, description: null, preacher: null }, transcription: transcription("Andy") };
+    const scheduled = { ...plan, main_speaker: " Andy Ivantsov " };
+    expect(initialPreacher({ ...video, plan: scheduled }, ["Recent"])).toEqual({ preacher: "Andy Ivantsov", source: "team" });
+    // A saved one still wins; an empty team slot falls back to the AI.
+    const saved = { ...video, plan: scheduled, review: { ...video.review, preacher: "Saved" } };
+    expect(initialPreacher(saved, [])).toEqual({ preacher: "Saved", source: "saved" });
+    expect(initialPreacher({ ...video, plan: { ...plan, main_speaker: null } }, [])).toEqual({ preacher: "Andy", source: "plan" });
+  });
+
   it("is the most recent one last, and nothing without one", () => {
     const video = { title: "a", review: { title: null, description: null, preacher: null }, transcription: transcription("  ") };
     expect(initialPreacher(video, ["Recent", "Older"])).toEqual({ preacher: "Recent", source: "recent" });

@@ -131,6 +131,9 @@ export interface PlanMatch {
   plan_url: string;
   /** What the AI was told about the service. */
   context: string;
+  /** Who the plan's team has down for the main sermon ("Main Sermon",
+   * "Preacher"...): the speaker, ahead of the AI's guess. */
+  main_speaker?: string | null;
 }
 
 export interface ServiceType {

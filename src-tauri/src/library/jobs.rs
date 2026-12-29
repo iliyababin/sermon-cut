@@ -900,6 +900,7 @@ mod tests {
             starts_at: "2026-12-23T03:30:00+00:00".into(),
             plan_url: "https://services.planningcenteronline.com/plans/9001".into(),
             context: "Youth Service\n- Main Sermon | Peter Sample".into(),
+            main_speaker: None,
         }
     }
 

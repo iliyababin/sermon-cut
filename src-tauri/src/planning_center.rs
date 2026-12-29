@@ -581,13 +581,16 @@ impl<'a> Api<'a> {
         );
         let items = self.get(&format!("{}/items?per_page=100", base)).await?;
         let people = self.get(&format!("{}/team_members?per_page=100", base)).await?;
-        let context = plan_context(time, &plan_items(&items), &speakers(&people), at.offset());
+        let speakers = speakers(&people);
+        let main_speaker = main_speaker(&speakers);
+        let context = plan_context(time, &plan_items(&items), &speakers, at.offset());
         log::info!(
             "Matched Planning Center plan {} ({}) starting {}",
             time.plan_id,
             time.service_type_name,
             time.starts_at.to_rfc3339()
         );
+        log::info!("The plan's team {} the main sermon's speaker", if main_speaker.is_some() { "names" } else { "doesn't name" });
         Ok(Some(PlanMatch {
             plan_id: time.plan_id.clone(),
             service_type_id: time.service_type_id.clone(),
@@ -596,6 +599,7 @@ impl<'a> Api<'a> {
             starts_at: time.starts_at.to_rfc3339(),
             plan_url: plan_url(&time.plan_id),
             context,
+            main_speaker,
         }))
     }
 }
@@ -739,6 +743,20 @@ pub fn speakers(reply: &serde_json::Value) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The person scheduled for the main sermon, from the plan's team: the
+/// first speaking role whose position says so, in this order ("Main
+/// Sermon", then "Preacher", ...). Short talks ("Short Word") never count.
+/// None when nobody is scheduled for one; the AI then reads the items.
+pub fn main_speaker(speakers: &[(String, String)]) -> Option<String> {
+    const MAIN: [&str; 6] = ["main sermon", "preach", "проповед", "sermon", "speaker", "message"];
+    let candidates: Vec<(String, &String)> = speakers
+        .iter()
+        .map(|(position, name)| (position.to_lowercase(), name))
+        .filter(|(position, _)| !position.contains("short"))
+        .collect();
+    MAIN.iter().find_map(|kind| candidates.iter().find(|(position, _)| position.contains(kind)).map(|(_, name)| (*name).clone()))
+}
+
 /// HTML as text: tags gone, the common entities read, spaces collapsed.
 pub fn plain_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
@@ -789,6 +807,9 @@ pub fn plan_context(time: &ServiceTime, items: &[PlanItem], speakers: &[(String,
         time.service_type_name,
         time.starts_at.with_timezone(offset).format("%A %B %-d %Y, %-I:%M %p")
     )];
+    if let Some(name) = main_speaker(speakers) {
+        lines.push(format!("Main sermon speaker (scheduled in the plan's team): {}", name));
+    }
     if let Some(title) = &time.plan_title {
         lines.push(format!("Plan title: {}", title));
     }
@@ -828,6 +849,10 @@ pub struct PlanMatch {
     /// What the AI was told (see `plan_context`). Names, not secrets, but
     /// never logged.
     pub context: String,
+    /// Who is scheduled for the main sermon in the plan's team (see
+    /// `main_speaker`): the speaker, ahead of the AI's guess.
+    #[serde(default)]
+    pub main_speaker: Option<String>,
 }
 
 #[cfg(test)]
@@ -1402,10 +1427,28 @@ mod tests {
         t.plan_title = Some("Christmas Youth".into());
         let pacific = FixedOffset::west_opt(8 * 3600).unwrap();
         let context = plan_context(&t, &items, &people, &pacific);
-        assert!(context.starts_with("Youth Service, Tuesday December 22 2026, 7:30 PM\nPlan title: Christmas Youth"), "{context}");
+        assert!(context.starts_with("Youth Service, Tuesday December 22 2026, 7:30 PM\nMain sermon speaker (scheduled in the plan's team): Peter Sample\nPlan title: Christmas Youth"), "{context}");
         assert!(context.contains("- Main Sermon: Peter Sample"));
         assert!(context.contains("- Main Sermon | Peter Sample \"The Light That Came\" | Luke 2:1"), "{context}");
         assert!(!context.contains("Joy to the World") && !context.contains("Drew"));
+    }
+
+    #[test]
+    fn the_main_sermon_position_names_the_speaker() {
+        let roles = |r: &[(&str, &str)]| r.iter().map(|(p, n)| (p.to_string(), n.to_string())).collect::<Vec<_>>();
+        // As the church's Youth Service plans have it.
+        assert_eq!(main_speaker(&roles(&[("Short Word", "Radu Turcan"), ("Main Sermon", "Andy Ivantsov")])).as_deref(), Some("Andy Ivantsov"));
+        // "Main Sermon" beats an earlier, weaker match; short talks never count.
+        assert_eq!(main_speaker(&roles(&[("Speaker", "Guest"), ("Main Sermon", "Pastor")])).as_deref(), Some("Pastor"));
+        assert_eq!(main_speaker(&roles(&[("Short Sermon", "Youth Leader"), ("Preacher", "Pastor")])).as_deref(), Some("Pastor"));
+        assert_eq!(main_speaker(&roles(&[("Проповедь", "Иван Петров")])).as_deref(), Some("Иван Петров"));
+        assert_eq!(main_speaker(&roles(&[("Short Word", "Radu Turcan"), ("Word", "Someone")])), None);
+        assert_eq!(main_speaker(&[]), None);
+        // Declined people are already out (see `speakers`).
+        let people = speakers(&serde_json::json!({"data":[
+            {"type":"PlanPerson","attributes":{"name":"Declined","team_position_name":"Main Sermon","status":"D"}},
+            {"type":"PlanPerson","attributes":{"name":"Stand In","team_position_name":"Preacher","status":"U"}}]}));
+        assert_eq!(main_speaker(&people).as_deref(), Some("Stand In"));
     }
 
     #[test]

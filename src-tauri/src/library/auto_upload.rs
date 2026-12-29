@@ -114,9 +114,11 @@ impl Library {
         let read = blocking(move || {
             let data = manifest::load_video_data(&dir);
             let transcription = manifest::load_transcript(&dir).filter(|t| t.file_hash == hash).map(|t| t.transcription);
-            (manifest::load_plan(&dir, &hash).is_some(), data.review, transcription)
+            (manifest::load_plan(&dir, &hash), data.review, transcription)
         });
-        let Ok((plan_matched, review, transcription)) = read.await else { return };
+        let Ok((plan, review, transcription)) = read.await else { return };
+        let plan_matched = plan.is_some();
+        let plan_speaker = plan.and_then(|p| p.main_speaker);
         let t = transcription.as_ref();
         let facts = AutoUploadFacts {
             planning_center_signed_in: planning_center,
@@ -124,7 +126,10 @@ impl Library {
             plan_matched,
             sermon_found: t.is_some_and(|t| t.sermon_start.is_some() && t.sermon_end.is_some()),
             has_title: filled(review.title.as_ref().or(t.and_then(|t| t.suggested_title.as_ref()))),
-            has_preacher: filled(review.preacher.as_ref().or(t.and_then(|t| t.suggested_preacher.as_ref()))),
+            // The same order the review fills the speaker in (prefill.ts).
+            has_preacher: filled(
+                review.preacher.as_ref().or(plan_speaker.as_ref()).or(t.and_then(|t| t.suggested_preacher.as_ref())),
+            ),
             youtube_signed_in: youtube,
             uploaded,
         };
@@ -260,6 +265,7 @@ mod tests {
             starts_at: "2026-12-23T03:30:00+00:00".into(),
             plan_url: "https://services.planningcenteronline.com/plans/9001".into(),
             context: "Main Sermon | Peter Sample".into(),
+            main_speaker: None,
         }
     }
 
@@ -331,6 +337,24 @@ mod tests {
         assert_eq!((o.starts_at, o.blocked.as_deref()), (None, Some("Not uploaded automatically: no Planning Center match.")));
         // A blocked one isn't started either.
         assert!(lib.start_auto_upload(&state, &id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_speaker_from_the_plans_team_is_enough() {
+        let (_t, lib, id, state) = matched();
+        let dir = lib.inner().paths.as_ref().unwrap().video_dir(&id).unwrap();
+        let hash = lib.inner().entry(&id).unwrap().fingerprint.hash.clone();
+        let mut t = manifest::load_transcript(&dir).unwrap();
+        t.transcription.suggested_preacher = None;
+        manifest::save_transcript(&dir, &t).unwrap();
+        // Neither the AI nor the plan's team names one: it waits.
+        lib.offer_auto_upload(&state, &id).await;
+        assert_eq!(offer(&lib, &id).unwrap().blocked.as_deref(), Some("Not uploaded automatically: no speaker name."));
+        // The team does.
+        let plan = PlanMatch { main_speaker: Some("Peter Sample".into()), ..plan() };
+        manifest::save_plan(&dir, &PlanFile { file_hash: hash, plan }).unwrap();
+        lib.offer_auto_upload(&state, &id).await;
+        assert!(offer(&lib, &id).unwrap().starts_at.is_some());
     }
 
     #[tokio::test]

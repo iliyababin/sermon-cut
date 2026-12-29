@@ -472,9 +472,11 @@ impl Library {
         Ok(())
     }
 
-    /// The plan this recording was matched to: the one saved with it (a
-    /// reprocess), or a new match (saved, so the next run reuses it).
-    /// Anything that goes wrong just means no plan; the job goes on.
+    /// The plan this recording was matched to, asked for again each run
+    /// (a plan is often filled in or fixed after the service) and saved.
+    /// When Planning Center can't be asked or no longer matches it, the
+    /// plan saved by an earlier run. Anything else just means no plan; the
+    /// job goes on.
     async fn plan_for<T: JobTools>(
         &self,
         app_state: &AppStateHandle,
@@ -485,16 +487,20 @@ impl Library {
         tools: &T,
     ) -> Option<PlanMatch> {
         let (dir, hash) = (video_dir.to_path_buf(), expected.hash.clone());
-        if let Some(plan) = blocking(move || manifest::load_plan(&dir, &hash)).await.ok().flatten() {
+        let saved = || async move {
+            let plan = blocking(move || manifest::load_plan(&dir, &hash)).await.ok().flatten()?;
             log::info!("Using the saved Planning Center plan {} ({})", plan.plan_id, plan.service_type);
-            return Some(plan);
-        }
-        let at = self.recorded_time(id, video_path, expected).await?;
+            Some(plan)
+        };
+        let Some(at) = self.recorded_time(id, video_path, expected).await else {
+            return saved().await;
+        };
         let plan = match tools.find_plan(app_state, at).await {
-            Ok(plan) => plan?,
+            Ok(Some(plan)) => plan,
+            Ok(None) => return saved().await,
             Err(e) => {
                 log::warn!("Couldn't look for the service in Planning Center: {}", e);
-                return None;
+                return saved().await;
             }
         };
         let file = PlanFile { file_hash: expected.hash.clone(), plan: plan.clone() };
@@ -944,14 +950,23 @@ mod tests {
         let detail = lib.detail(&id).unwrap();
         assert_eq!(detail.plan, Some(plan()));
 
-        // Reprocess: the saved plan again, without asking Planning Center,
-        // and it survives the commit.
+        // Reprocess with Planning Center not matching (or not reachable):
+        // the saved plan again, and it survives the commit.
         lib.reprocess(&id).await.unwrap();
         let tools = run(FakeTools::default()).await;
-        assert!(tools.plan_asks.lock().unwrap().is_empty());
+        assert_eq!(tools.plan_asks.lock().unwrap().len(), 1, "asked again");
         let sent: serde_json::Value = serde_json::from_slice(&bodies.lock().unwrap()[1]).unwrap();
         assert_eq!(sent["plan_context"], plan().context);
         assert_eq!(lib.detail(&id).unwrap().plan, Some(plan()));
+
+        // The plan was filled in after the service: a reprocess takes the
+        // new one and keeps it.
+        let filled_in = PlanMatch { main_speaker: Some("Peter Sample".into()), context: "Main Sermon | Peter Sample (filled in)".into(), ..plan() };
+        lib.reprocess(&id).await.unwrap();
+        run(FakeTools { plan: Some(filled_in.clone()), ..Default::default() }).await;
+        let sent: serde_json::Value = serde_json::from_slice(&bodies.lock().unwrap()[2]).unwrap();
+        assert_eq!(sent["plan_context"], filled_in.context);
+        assert_eq!(lib.detail(&id).unwrap().plan, Some(filled_in));
     }
 
     #[tokio::test]

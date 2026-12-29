@@ -583,14 +583,20 @@ impl<'a> Api<'a> {
         let people = self.get(&format!("{}/team_members?per_page=100", base)).await?;
         let speakers = speakers(&people);
         let main_speaker = main_speaker(&speakers);
-        let context = plan_context(time, &plan_items(&items), &speakers, at.offset());
+        let items = plan_items(&items);
+        let has_sermon = has_sermon(main_speaker.as_deref(), &items);
+        let context = plan_context(time, &items, &speakers, at.offset());
         log::info!(
             "Matched Planning Center plan {} ({}) starting {}",
             time.plan_id,
             time.service_type_name,
             time.starts_at.to_rfc3339()
         );
-        log::info!("The plan's team {} the main sermon's speaker", if main_speaker.is_some() { "names" } else { "doesn't name" });
+        log::info!(
+            "The plan's team {} the main sermon's speaker; the plan {}",
+            if main_speaker.is_some() { "names" } else { "doesn't name" },
+            if has_sermon { "has a sermon" } else { "has no sermon" }
+        );
         Ok(Some(PlanMatch {
             plan_id: time.plan_id.clone(),
             service_type_id: time.service_type_id.clone(),
@@ -600,6 +606,7 @@ impl<'a> Api<'a> {
             plan_url: plan_url(&time.plan_id),
             context,
             main_speaker,
+            has_sermon,
         }))
     }
 }
@@ -757,6 +764,18 @@ pub fn main_speaker(speakers: &[(String, String)]) -> Option<String> {
     MAIN.iter().find_map(|kind| candidates.iter().find(|(position, _)| position.contains(kind)).map(|(_, name)| (*name).clone()))
 }
 
+/// Whether the plan has a sermon: someone is down for it in the team (see
+/// `main_speaker`), or an item is named like one ("Main Sermon",
+/// "Sermon & Prayer", "Проповедь 1"). A town hall or a Christmas play has
+/// neither, and isn't uploaded by itself.
+pub fn has_sermon(main_speaker: Option<&str>, items: &[PlanItem]) -> bool {
+    main_speaker.is_some()
+        || items.iter().any(|i| {
+            let t = i.title.to_lowercase();
+            ["sermon", "preach", "проповед", "message"].iter().any(|w| t.contains(w))
+        })
+}
+
 /// HTML as text: tags gone, the common entities read, spaces collapsed.
 pub fn plain_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
@@ -853,6 +872,9 @@ pub struct PlanMatch {
     /// `main_speaker`): the speaker, ahead of the AI's guess.
     #[serde(default)]
     pub main_speaker: Option<String>,
+    /// Whether the plan has a sermon at all (see `has_sermon`).
+    #[serde(default)]
+    pub has_sermon: bool,
 }
 
 #[cfg(test)]
@@ -1449,6 +1471,18 @@ mod tests {
             {"type":"PlanPerson","attributes":{"name":"Declined","team_position_name":"Main Sermon","status":"D"}},
             {"type":"PlanPerson","attributes":{"name":"Stand In","team_position_name":"Preacher","status":"U"}}]}));
         assert_eq!(main_speaker(&people).as_deref(), Some("Stand In"));
+    }
+
+    #[test]
+    fn a_plan_without_a_sermon_is_told_apart() {
+        let item = |t: &str| PlanItem { title: t.into(), description: None, details: None };
+        assert!(has_sermon(Some("Pastor"), &[]));
+        for title in ["Main Sermon", "Sermon & Prayer", "First Sermon: Anna", "Проповедь 1", "Message"] {
+            assert!(has_sermon(None, &[item("Welcome"), item(title)]), "{title}");
+        }
+        // A town hall, a play, a baptism.
+        assert!(!has_sermon(None, &[item("Welcome"), item("Town Hall Q&A"), item("Budget update"), item("Closing prayer")]));
+        assert!(!has_sermon(None, &[]));
     }
 
     #[test]

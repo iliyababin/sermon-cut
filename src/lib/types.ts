@@ -283,6 +283,10 @@ export interface Settings {
   auto_process: boolean;
   /** Upload a new recording by itself when everything it needs is there. */
   auto_upload: boolean;
+  /** Only a recording made at most this many days ago uploads by itself (1–30). */
+  auto_upload_max_age_days: number;
+  /** How long the countdown before an automatic upload runs (0–60). */
+  auto_upload_delay_minutes: number;
   planning_center_status: "signed_out" | "signed_in" | "expired";
   planning_center_organization: string | null;
   planning_center_user: string | null;
@@ -301,6 +305,8 @@ export interface SettingsPatch {
   youtube_playlist_id?: string;
   auto_process?: boolean;
   auto_upload?: boolean;
+  auto_upload_max_age_days?: number;
+  auto_upload_delay_minutes?: number;
   planning_center_service_type?: string;
   recent_preachers?: string[];
 }

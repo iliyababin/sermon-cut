@@ -134,14 +134,82 @@ export function SettingsYouTube({
           <span>
             <span className="block text-sm font-medium">Upload new recordings automatically</span>
             <span className="block text-sm text-muted-foreground">
-              When a recording that was processed automatically matches a Planning Center service and has a sermon,
-              a title and a speaker, it uploads after a two-minute countdown (with the default playlist and the last
+              When a recording that was processed automatically matches a Planning Center plan with a sermon, and
+              has a title and a speaker, it uploads after a countdown (with the default playlist and the last
               privacy used), unless you cancel it or review it first. Only while Sermon Cut is open.
             </span>
           </span>
         </label>
         <FieldError message={fieldErrors.auto_upload} />
+
+        <div className={`mt-3 ml-7 grid gap-3 sm:grid-cols-2 ${settings.auto_upload ? "" : "opacity-50"}`}>
+          <NumberSetting
+            id="settings-auto-upload-days"
+            label="Only recordings from the last"
+            unit={(n) => (n === 1 ? "day" : "days")}
+            value={settings.auto_upload_max_age_days}
+            min={1}
+            max={30}
+            disabled={!settings.auto_upload}
+            onChange={(n) => edit("auto_upload_max_age_days", n)}
+            hint="Older ones found in the folder wait for you."
+          />
+          <NumberSetting
+            id="settings-auto-upload-delay"
+            label="Countdown before uploading"
+            unit={(n) => (n === 1 ? "minute" : "minutes")}
+            value={settings.auto_upload_delay_minutes}
+            min={0}
+            max={60}
+            disabled={!settings.auto_upload}
+            onChange={(n) => edit("auto_upload_delay_minutes", n)}
+            hint="Time to cancel or review first."
+          />
+        </div>
+        <FieldError message={fieldErrors.auto_upload_max_age_days ?? fieldErrors.auto_upload_delay_minutes} />
       </div>
+    </div>
+  );
+}
+
+/** A whole number in [min, max]; out of range or not a number is moved
+ * into it (the backend clamps the same way). */
+export function clampWhole(raw: string, min: number, max: number, fallback: number): number {
+  const n = Math.round(Number(raw));
+  return raw.trim() === "" || !Number.isFinite(n) ? fallback : Math.min(max, Math.max(min, n));
+}
+
+function NumberSetting(props: {
+  id: string;
+  label: string;
+  unit: (n: number) => string;
+  value: number;
+  min: number;
+  max: number;
+  disabled: boolean;
+  onChange: (n: number) => void;
+  hint: string;
+}) {
+  return (
+    <div>
+      <label htmlFor={props.id} className="block text-sm font-medium mb-1">
+        {props.label}
+      </label>
+      <div className="flex items-center gap-2">
+        <input
+          id={props.id}
+          type="number"
+          min={props.min}
+          max={props.max}
+          step={1}
+          value={props.value}
+          disabled={props.disabled}
+          onChange={(e) => props.onChange(clampWhole(e.target.value, props.min, props.max, props.value))}
+          className="w-20 px-3 py-1.5 border border-input rounded-lg focus:outline-hidden focus:ring-2 focus:ring-ring bg-background disabled:cursor-not-allowed"
+        />
+        <span className="text-sm text-muted-foreground">{props.unit(props.value)}</span>
+      </div>
+      <p className="text-xs text-muted-foreground mt-1">{props.hint}</p>
     </div>
   );
 }

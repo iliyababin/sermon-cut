@@ -10,6 +10,8 @@ export const EDITABLE_SETTINGS = [
   "youtube_playlist_id",
   "auto_process",
   "auto_upload",
+  "auto_upload_max_age_days",
+  "auto_upload_delay_minutes",
   "planning_center_service_type",
   "recent_preachers",
 ] as const satisfies readonly (keyof Settings & keyof SettingsPatch)[];

@@ -38,6 +38,8 @@ const initial: SettingsType = {
   youtube_channel_name: null,  recent_preachers: [],
   auto_process: false,
   auto_upload: true,
+  auto_upload_max_age_days: 2,
+  auto_upload_delay_minutes: 2,
   planning_center_status: "signed_out",
   planning_center_organization: null,
   planning_center_user: null,

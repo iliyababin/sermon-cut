@@ -901,6 +901,7 @@ mod tests {
             plan_url: "https://services.planningcenteronline.com/plans/9001".into(),
             context: "Youth Service\n- Main Sermon | Peter Sample".into(),
             main_speaker: None,
+            has_sermon: true,
         }
     }
 

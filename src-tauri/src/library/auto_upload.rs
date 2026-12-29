@@ -13,8 +13,6 @@
 
 use super::*;
 
-/// How long the card counts down before the upload starts.
-pub const AUTO_UPLOAD_DELAY_MS: i64 = 2 * 60 * 1000;
 
 /// A recording's automatic upload, as its card shows it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -31,6 +29,12 @@ pub struct AutoUploadFacts {
     pub planning_center_signed_in: bool,
     pub service_type_chosen: bool,
     pub plan_matched: bool,
+    /// The matched plan has a sermon (planning_center::has_sermon).
+    pub plan_has_sermon: bool,
+    /// How long ago it was recorded, in hours (None: not known).
+    pub recorded_hours_ago: Option<f64>,
+    /// The most days ago a recording may have been made (Settings).
+    pub max_age_days: u32,
     pub sermon_found: bool,
     pub has_title: bool,
     pub has_preacher: bool,
@@ -41,26 +45,36 @@ pub struct AutoUploadFacts {
 }
 
 /// Why a recording won't upload by itself, or None if it may.
-pub fn auto_upload_blocker(f: &AutoUploadFacts) -> Option<&'static str> {
-    if f.uploaded {
-        Some("it was uploaded before")
+pub fn auto_upload_blocker(f: &AutoUploadFacts) -> Option<String> {
+    let why = if f.uploaded {
+        "it was uploaded before"
     } else if !f.planning_center_signed_in {
-        Some("not signed in to Planning Center")
+        "not signed in to Planning Center"
     } else if !f.service_type_chosen {
-        Some("no Planning Center service chosen in Settings")
+        "no Planning Center service chosen in Settings"
     } else if !f.plan_matched {
-        Some("no Planning Center match")
+        "no Planning Center match"
+    } else if !f.plan_has_sermon {
+        "the Planning Center plan has no sermon"
+    } else if f.recorded_hours_ago.is_none() {
+        "when it was recorded isn't known"
+    } else if f.recorded_hours_ago.is_some_and(|h| h > f.max_age_days as f64 * 24.0) {
+        return Some(format!(
+            "recorded more than {} ago",
+            if f.max_age_days == 1 { "a day".to_string() } else { format!("{} days", f.max_age_days) }
+        ));
     } else if !f.sermon_found {
-        Some("the AI didn't find the sermon")
+        "the AI didn't find the sermon"
     } else if !f.has_preacher {
-        Some("no speaker name")
+        "no speaker name"
     } else if !f.has_title {
-        Some("no title")
+        "no title"
     } else if !f.youtube_signed_in {
-        Some("not signed in to YouTube")
+        "not signed in to YouTube"
     } else {
-        None
-    }
+        return None;
+    };
+    Some(why.to_string())
 }
 
 fn blocked_message(reason: &str) -> String {
@@ -92,22 +106,24 @@ impl Library {
     /// After a new recording's first processing: start its countdown, or
     /// say why it won't upload by itself.
     pub async fn offer_auto_upload(&self, app_state: &AppStateHandle, id: &str) {
-        let (on, planning_center, service_type_chosen, youtube) = {
+        let (on, planning_center, service_type_chosen, youtube, max_age_days, delay_minutes) = {
             let s = app_state.lock().await;
             (
                 s.settings.auto_upload,
                 s.settings.planning_center_auth.as_ref().is_some_and(|a| a.signed_in()),
                 s.settings.planning_center_service_type.is_some(),
                 s.settings.youtube_auth.as_ref().is_some_and(|a| a.refresh_token.is_some() || a.access_token.is_some()),
+                s.settings.auto_upload_max_age_days,
+                s.settings.auto_upload_delay_minutes,
             )
         };
         if !on {
             return;
         }
-        let Ok((dir, hash, uploaded)) = self.with_entry(id, |g, paths| {
+        let Ok((dir, hash, uploaded, recorded)) = self.with_entry(id, |g, paths| {
             let e = g.entry(id)?;
             let uploaded = !e.uploads.is_empty() || e.upload_session.is_some() || g.duplicate_upload(id, &e.fingerprint.hash).is_some();
-            Ok((paths.video_dir(id)?, e.fingerprint.hash.clone(), uploaded))
+            Ok((paths.video_dir(id)?, e.fingerprint.hash.clone(), uploaded, e.recorded_time()))
         }) else {
             return;
         };
@@ -118,12 +134,17 @@ impl Library {
         });
         let Ok((plan, review, transcription)) = read.await else { return };
         let plan_matched = plan.is_some();
+        let plan_has_sermon = plan.as_ref().is_some_and(|p| p.has_sermon);
         let plan_speaker = plan.and_then(|p| p.main_speaker);
+        let recorded_hours_ago = recorded.map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_minutes() as f64 / 60.0);
         let t = transcription.as_ref();
         let facts = AutoUploadFacts {
             planning_center_signed_in: planning_center,
             service_type_chosen,
             plan_matched,
+            plan_has_sermon,
+            recorded_hours_ago,
+            max_age_days,
             sermon_found: t.is_some_and(|t| t.sermon_start.is_some() && t.sermon_end.is_some()),
             has_title: filled(review.title.as_ref().or(t.and_then(|t| t.suggested_title.as_ref()))),
             // The same order the review fills the speaker in (prefill.ts).
@@ -134,13 +155,14 @@ impl Library {
             uploaded,
         };
         let blocker = auto_upload_blocker(&facts);
+        let delay_ms = delay_minutes as i64 * 60 * 1000;
         let offer = AutoUpload {
-            starts_at: blocker.is_none().then(|| chrono::Utc::now().timestamp_millis() + AUTO_UPLOAD_DELAY_MS),
-            blocked: blocker.map(blocked_message),
+            starts_at: blocker.is_none().then(|| chrono::Utc::now().timestamp_millis() + delay_ms),
+            blocked: blocker.as_deref().map(blocked_message),
         };
         self.inner().auto_uploads.insert(id.to_string(), offer);
         match blocker {
-            None => log::info!("Uploading {} automatically in {} s unless cancelled", id, AUTO_UPLOAD_DELAY_MS / 1000),
+            None => log::info!("Uploading {} automatically in {} min unless cancelled", id, delay_minutes),
             Some(why) => log::info!("Not uploading {} automatically: {}", id, why),
         }
     }
@@ -227,6 +249,9 @@ mod tests {
             planning_center_signed_in: true,
             service_type_chosen: true,
             plan_matched: true,
+            plan_has_sermon: true,
+            recorded_hours_ago: Some(1.0),
+            max_age_days: 2,
             sermon_found: true,
             has_title: true,
             has_preacher: true,
@@ -238,11 +263,15 @@ mod tests {
     #[test]
     fn everything_must_be_there_to_upload_by_itself() {
         assert_eq!(auto_upload_blocker(&ready()), None);
-        let cases: [(fn(&mut AutoUploadFacts), &str); 8] = [
+        let cases: [(fn(&mut AutoUploadFacts), &str); 12] = [
             (|f| f.uploaded = true, "it was uploaded before"),
             (|f| f.planning_center_signed_in = false, "not signed in to Planning Center"),
             (|f| f.service_type_chosen = false, "no Planning Center service chosen in Settings"),
             (|f| f.plan_matched = false, "no Planning Center match"),
+            (|f| f.plan_has_sermon = false, "the Planning Center plan has no sermon"),
+            (|f| f.recorded_hours_ago = None, "when it was recorded isn't known"),
+            (|f| f.recorded_hours_ago = Some(49.0), "recorded more than 2 days ago"),
+            (|f| (f.recorded_hours_ago, f.max_age_days) = (Some(25.0), 1), "recorded more than a day ago"),
             (|f| f.sermon_found = false, "the AI didn't find the sermon"),
             (|f| f.has_preacher = false, "no speaker name"),
             (|f| f.has_title = false, "no title"),
@@ -251,7 +280,12 @@ mod tests {
         for (change, why) in cases {
             let mut f = ready();
             change(&mut f);
-            assert_eq!(auto_upload_blocker(&f), Some(why));
+            assert_eq!(auto_upload_blocker(&f).as_deref(), Some(why));
+        }
+        // Within the days allowed.
+        for (hours, days) in [(47.9, 2), (24.0, 1), (24.0 * 30.0, 30)] {
+            let f = AutoUploadFacts { recorded_hours_ago: Some(hours), max_age_days: days, ..ready() };
+            assert_eq!(auto_upload_blocker(&f), None, "{hours} h, {days} days");
         }
         assert_eq!(blocked_message("no Planning Center match"), "Not uploaded automatically: no Planning Center match.");
     }
@@ -266,6 +300,7 @@ mod tests {
             plan_url: "https://services.planningcenteronline.com/plans/9001".into(),
             context: "Main Sermon | Peter Sample".into(),
             main_speaker: None,
+            has_sermon: true,
         }
     }
 
@@ -294,6 +329,7 @@ mod tests {
         s.settings.planning_center_auth =
             Some(crate::state::PlanningCenterAuth { refresh_token: Some("p".into()), ..Default::default() });
         s.settings.planning_center_service_type = Some("11".into());
+        lib.inner().entry_mut(&id).unwrap().recorded_at = Some(chrono::Utc::now().to_rfc3339());
         (t, lib, id, Arc::new(tokio::sync::Mutex::new(s)))
     }
 
@@ -309,7 +345,7 @@ mod tests {
         let o = offer(&lib, &id).unwrap();
         let starts = o.starts_at.unwrap();
         assert!(o.blocked.is_none());
-        assert!((starts - chrono::Utc::now().timestamp_millis() - AUTO_UPLOAD_DELAY_MS).abs() < 5000);
+        assert!((starts - chrono::Utc::now().timestamp_millis() - 2 * 60 * 1000).abs() < 5000, "two minutes by default");
         // Not yet.
         assert!(lib.start_auto_upload(&state, &id).await.unwrap_err().contains("isn't time"));
         lib.inner().auto_uploads.get_mut(&id).unwrap().starts_at = Some(0);
@@ -355,6 +391,31 @@ mod tests {
         manifest::save_plan(&dir, &PlanFile { file_hash: hash, plan }).unwrap();
         lib.offer_auto_upload(&state, &id).await;
         assert!(offer(&lib, &id).unwrap().starts_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_old_recording_or_a_plan_without_a_sermon_waits_and_the_countdown_is_settable() {
+        let (_t, lib, id, state) = matched();
+        let blocked = |lib: &Library| offer(lib, &id).unwrap().blocked;
+        // Recorded three days ago, two allowed.
+        lib.inner().entry_mut(&id).unwrap().recorded_at = Some((chrono::Utc::now() - chrono::Duration::days(3)).to_rfc3339());
+        lib.offer_auto_upload(&state, &id).await;
+        assert_eq!(blocked(&lib).as_deref(), Some("Not uploaded automatically: recorded more than 2 days ago."));
+        // Seven allowed: it counts down, as long as set.
+        {
+            let mut s = state.lock().await;
+            s.settings.auto_upload_max_age_days = 7;
+            s.settings.auto_upload_delay_minutes = 5;
+        }
+        lib.offer_auto_upload(&state, &id).await;
+        let starts = offer(&lib, &id).unwrap().starts_at.unwrap();
+        assert!((starts - chrono::Utc::now().timestamp_millis() - 5 * 60 * 1000).abs() < 5000);
+        // A plan with no sermon (a town hall): it waits.
+        let dir = lib.inner().paths.as_ref().unwrap().video_dir(&id).unwrap();
+        let hash = lib.inner().entry(&id).unwrap().fingerprint.hash.clone();
+        manifest::save_plan(&dir, &PlanFile { file_hash: hash, plan: PlanMatch { has_sermon: false, ..plan() } }).unwrap();
+        lib.offer_auto_upload(&state, &id).await;
+        assert_eq!(blocked(&lib).as_deref(), Some("Not uploaded automatically: the Planning Center plan has no sermon."));
     }
 
     #[tokio::test]

@@ -193,6 +193,14 @@ pub struct Settings {
     /// needs is there (see `library::runtime::auto_upload_blocker`).
     #[serde(default = "default_true")]
     pub auto_upload: bool,
+    /// Only a recording made at most this many days ago uploads by itself
+    /// (one recorded while the app was closed still does, an old one found
+    /// in the folder doesn't).
+    #[serde(default = "default_auto_upload_max_age_days")]
+    pub auto_upload_max_age_days: u32,
+    /// How long the countdown before an automatic upload runs.
+    #[serde(default = "default_auto_upload_delay_minutes")]
+    pub auto_upload_delay_minutes: u32,
     #[serde(default)]
     pub planning_center_auth: Option<PlanningCenterAuth>,
     /// The Planning Center service type recordings are matched against, by
@@ -204,6 +212,19 @@ pub struct Settings {
 
 fn default_true() -> bool {
     true
+}
+
+/// The ranges Settings allows for `auto_upload_max_age_days` and
+/// `auto_upload_delay_minutes`; a value outside is moved into them.
+pub const AUTO_UPLOAD_MAX_AGE_DAYS: std::ops::RangeInclusive<u32> = 1..=30;
+pub const AUTO_UPLOAD_DELAY_MINUTES: std::ops::RangeInclusive<u32> = 0..=60;
+
+fn default_auto_upload_max_age_days() -> u32 {
+    2
+}
+
+fn default_auto_upload_delay_minutes() -> u32 {
+    2
 }
 
 impl std::fmt::Debug for Settings {
@@ -221,6 +242,8 @@ impl std::fmt::Debug for Settings {
             .field("auto_process", &self.auto_process)
             .field("auto_process_since", &self.auto_process_since)
             .field("auto_upload", &self.auto_upload)
+            .field("auto_upload_max_age_days", &self.auto_upload_max_age_days)
+            .field("auto_upload_delay_minutes", &self.auto_upload_delay_minutes)
             .field("planning_center_auth", &self.planning_center_auth)
             .field("planning_center_service_type", &self.planning_center_service_type)
             .finish()
@@ -228,10 +251,12 @@ impl std::fmt::Debug for Settings {
 }
 
 /// Settings whose values may go in the log (as saved in state.json).
-const LOGGED_SETTINGS: [&str; 8] = [
+const LOGGED_SETTINGS: [&str; 10] = [
     "download_quality",
     "auto_process",
     "auto_upload",
+    "auto_upload_max_age_days",
+    "auto_upload_delay_minutes",
     "upload_privacy",
     "output_folder",
     "logo_path",
@@ -302,6 +327,8 @@ pub struct SettingsView {
     pub recent_preachers: Vec<String>,
     pub auto_process: bool,
     pub auto_upload: bool,
+    pub auto_upload_max_age_days: u32,
+    pub auto_upload_delay_minutes: u32,
     /// "signed_out", "signed_in" or "expired" (see `PlanningCenterAuth::expired`).
     pub planning_center_status: &'static str,
     pub planning_center_organization: Option<String>,
@@ -356,6 +383,10 @@ pub struct SettingsPatch {
     #[serde(default)]
     pub auto_upload: Option<bool>,
     #[serde(default)]
+    pub auto_upload_max_age_days: Option<u32>,
+    #[serde(default)]
+    pub auto_upload_delay_minutes: Option<u32>,
+    #[serde(default)]
     pub planning_center_service_type: Option<String>,
     /// The speakers offered in the review, as edited in Settings.
     #[serde(default)]
@@ -399,6 +430,8 @@ impl SettingsPatch {
             youtube_playlist_id: _,
             auto_process: _,
             auto_upload: _,
+            auto_upload_max_age_days: _,
+            auto_upload_delay_minutes: _,
             planning_center_service_type: _,
             recent_preachers: _,
         } = self;
@@ -425,6 +458,8 @@ impl SettingsPatch {
             youtube_playlist_id,
             auto_process,
             auto_upload,
+            auto_upload_max_age_days,
+            auto_upload_delay_minutes,
             planning_center_service_type,
             recent_preachers
         );
@@ -470,6 +505,8 @@ impl Default for Settings {
             auto_process: false,
             auto_process_since: None,
             auto_upload: true,
+            auto_upload_max_age_days: default_auto_upload_max_age_days(),
+            auto_upload_delay_minutes: default_auto_upload_delay_minutes(),
             planning_center_auth: None,
             planning_center_service_type: None,
         }
@@ -492,6 +529,8 @@ impl Settings {
             recent_preachers: self.recent_preachers.clone(),
             auto_process: self.auto_process,
             auto_upload: self.auto_upload,
+            auto_upload_max_age_days: self.auto_upload_max_age_days,
+            auto_upload_delay_minutes: self.auto_upload_delay_minutes,
             planning_center_status: match &self.planning_center_auth {
                 Some(a) if a.signed_in() => "signed_in",
                 Some(a) if a.expired => "expired",
@@ -537,6 +576,12 @@ impl Settings {
         }
         if let Some(on) = patch.auto_upload {
             self.auto_upload = on;
+        }
+        if let Some(days) = patch.auto_upload_max_age_days {
+            self.auto_upload_max_age_days = days.clamp(*AUTO_UPLOAD_MAX_AGE_DAYS.start(), *AUTO_UPLOAD_MAX_AGE_DAYS.end());
+        }
+        if let Some(minutes) = patch.auto_upload_delay_minutes {
+            self.auto_upload_delay_minutes = minutes.clamp(*AUTO_UPLOAD_DELAY_MINUTES.start(), *AUTO_UPLOAD_DELAY_MINUTES.end());
         }
         if let Some(names) = &patch.recent_preachers {
             self.recent_preachers = clean_preachers(names);
@@ -1147,6 +1192,25 @@ mod tests {
         let mut s = old;
         s.apply(&serde_json::from_value(serde_json::json!({ "auto_upload": false })).unwrap());
         assert!(!s.auto_upload && !s.view().auto_upload);
+    }
+
+    #[test]
+    fn the_automatic_upload_waits_two_days_and_two_minutes_unless_changed() {
+        let old: Settings = serde_json::from_value(serde_json::json!({
+            "download_quality": "best", "output_folder": "", "modal_api_url": "x", "modal_api_key": null,
+        }))
+        .unwrap();
+        assert_eq!((old.auto_upload_max_age_days, old.auto_upload_delay_minutes), (2, 2));
+        let mut s = old;
+        let set = |s: &mut Settings, days: u32, minutes: u32| {
+            s.apply(&serde_json::from_value(serde_json::json!({ "auto_upload_max_age_days": days, "auto_upload_delay_minutes": minutes })).unwrap())
+        };
+        set(&mut s, 7, 0);
+        assert_eq!((s.view().auto_upload_max_age_days, s.view().auto_upload_delay_minutes), (7, 0));
+        set(&mut s, 0, 500);
+        assert_eq!((s.auto_upload_max_age_days, s.auto_upload_delay_minutes), (1, 60));
+        set(&mut s, 400, 5);
+        assert_eq!((s.auto_upload_max_age_days, s.auto_upload_delay_minutes), (30, 5));
     }
 
     #[test]

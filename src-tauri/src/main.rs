@@ -322,6 +322,7 @@ fn main() {
             library::commands::cancel_upload,
             library::commands::forget_upload_session,
             library::commands::youtube_update_metadata,
+            library::commands::youtube_update_upload,
             library::commands::retry_thumbnail,
             library::commands::cancel_auto_upload,
             library::commands::start_auto_upload,

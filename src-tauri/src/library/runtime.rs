@@ -39,6 +39,9 @@ pub use view::*;
 #[path = "auto_upload.rs"]
 mod auto_upload;
 pub use auto_upload::*;
+#[path = "youtube_update.rs"]
+mod youtube_update;
+pub use youtube_update::*;
 
 pub type AppStateHandle = Arc<tokio::sync::Mutex<AppState>>;
 

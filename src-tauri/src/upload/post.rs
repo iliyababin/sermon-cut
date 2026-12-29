@@ -137,6 +137,21 @@ pub async fn after_upload(
     warnings
 }
 
+/// `set_thumbnail` with a fresh token, refreshed once after a 401.
+pub async fn set_thumbnail_authed(
+    http: &Client,
+    endpoints: &Endpoints,
+    tokens: &dyn TokenSource,
+    video_id: &str,
+    thumbnail: &Thumbnail,
+) -> Result<(), UploadError> {
+    let result = authed(tokens, |t| async move { set_thumbnail(http, endpoints, &t, video_id, thumbnail).await }).await;
+    if let Err(e) = &result {
+        log::warn!("Setting the thumbnail of {} failed: {}", video_id, e.log_text());
+    }
+    result
+}
+
 async fn check(resp: Result<reqwest::Response, reqwest::Error>) -> Result<(), UploadError> {
     let resp = resp.map_err(UploadError::from_reqwest)?;
     let status = resp.status().as_u16();

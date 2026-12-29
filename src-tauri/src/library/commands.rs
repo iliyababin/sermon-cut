@@ -1,7 +1,10 @@
 //! Tauri commands for the library screen, review screen and downloads.
 
 use super::manifest::Review;
-use super::runtime::{AppStateHandle, EntrySession, Library, LibraryView, StorageView, UploadOptions, VideoDetail};
+use super::runtime::{
+    update_on_youtube, AppStateHandle, EntrySession, Library, LibraryView, StorageView, UploadOptions, VideoDetail, YouTubeUpdate,
+    YouTubeUpdateRequest,
+};
 use crate::upload::client::{video_metadata, VideoUpload};
 use crate::upload::{self, AfterUpload, Thumbnail, TokenSource, UploadConfig, UploadError, UploadOutcome, UploadWarning};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -543,6 +546,30 @@ pub async fn youtube_update_metadata(
     lib.record_metadata_on_youtube(&video_id, &youtube_id, &title, &description);
     changed(&app_handle);
     Ok(())
+}
+
+/// "Update on YouTube": give one of this video's uploads the review's
+/// thumbnail (rendered and resolved as for an upload) and title and
+/// description, sending only what differs from what YouTube has. The video
+/// file isn't uploaded again.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn youtube_update_upload(
+    lib: State<'_, LibraryHandle>,
+    state: State<'_, AppStateHandle>,
+    app_handle: AppHandle,
+    video_id: String,
+    youtube_id: String,
+    title: String,
+    description: String,
+    thumbnail_source: Option<String>,
+    render_key: Option<String>,
+) -> Result<YouTubeUpdate, String> {
+    let tokens = crate::commands::AppTokens { state: &state, app: &app_handle };
+    let req = YouTubeUpdateRequest { youtube_id, title, description, thumbnail_source, render_key };
+    let result = update_on_youtube(&lib, &upload::http_client(), &upload::Endpoints::youtube(), &tokens, &video_id, &req).await;
+    changed(&app_handle);
+    result
 }
 
 /// "Set thumbnail again" for the last upload, by its stored YouTube id.

@@ -1,7 +1,8 @@
 """Sermon Cut — Modal backend.
 
 One endpoint. POST base64-encoded audio, get back a Whisper transcript plus
-an LLM pass that locates the sermon inside a full service recording.
+two LLM calls: one locates the sermon inside the full service recording, the
+other writes its YouTube title, description and chapters.
 
 The endpoint itself runs on a small CPU container that Modal doesn't
 preempt; it hands the audio to a GPU function (`transcribe_gpu`) and runs
@@ -16,7 +17,9 @@ preemption lost the request: there was no stored input to rerun.)
 Needs one workspace secret named `openrouter-api-key`:
 
     OPENROUTER_API_KEY   (required)  your OpenRouter key
-    ANALYSIS_MODEL       (optional)  defaults to anthropic/claude-sonnet-5.5
+    ANALYSIS_MODELS      (optional)  comma-separated, tried in order for each
+                                     call; defaults to Claude Haiku 5.5, then
+                                     Sonnet 5.5 (ANALYSIS_MODEL is no longer read)
     WHISPER_MODEL        (optional)  defaults to large-v3-turbo
     API_TOKEN            (optional)  if set, callers must send
                                      `Authorization: Bearer <token>`
@@ -33,10 +36,9 @@ from fastapi.responses import JSONResponse
 
 from analysis import (
     BodyTooLarge,
-    build_analysis_prompt,
+    analyze_in_two_steps,
     build_response,
     clean_plan_context,
-    format_transcript,
     openrouter_client_kwargs,
     parse_analysis,
     read_body_capped,
@@ -95,72 +97,56 @@ WHISPER_PROMPT = (
     "offering."
 )
 
-# Edit this to retarget the analysis at a different kind of service.
-ANALYSIS_PROMPT = """This is a Youth Service video. Find the MAIN SERMON to clip for YouTube.
+# Edit these to retarget the analysis at a different kind of service.
+# Two calls: FIND_PROMPT reads the whole service and says where the main
+# sermon is and who preached; WRITE_PROMPT reads only that sermon and writes
+# its YouTube title, description and chapters. Both get the church's service
+# plan when the app sends one ({plan_section}).
+FIND_PROMPT = """This is a Youth Service video. Find the MAIN SERMON to clip for YouTube.
 
-IMPORTANT: Respond ONLY in English. All output must be in English regardless of any non-English speech in the transcript.
+IMPORTANT: Respond ONLY in English, whatever language is spoken.
 
 CRITICAL: Youth services often have MULTIPLE teaching segments:
 1. SHORT opening message (10-20 min) - often a student or youth leader
 2. Announcements / Testimonies / Offering (5-15 min)
 3. MAIN SERMON (25-45 min) - usually the youth pastor, happens AFTER announcements
 
-YOU MUST scan the ENTIRE transcript and find the LONGEST teaching segment. The main sermon is usually in the SECOND HALF of the service.
+Scan the ENTIRE transcript for ALL teaching segments. When the service plan
+below marks the main sermon, cut that one. Without a plan, cut the LONGEST
+teaching segment; it is usually in the SECOND HALF of the service.
 
 The sermon:
 - STARTS when the main speaker begins teaching (usually with scripture or "today we're talking about...")
 - ENDS when they say "let's pray" or "amen" or worship music starts
 
-Your tasks:
-1. Scan the ENTIRE transcript for ALL teaching segments
-2. Compare their lengths and select the LONGEST one (this is the main sermon)
-3. Create a catchy YouTube title (3-7 words) - punchy, clickable
-4. Write exactly 3 sentences for the description - start with a rhetorical question that hooks the reader, then describe the themes naturally in an inviting tone
-5. Identify the main sermon's speaker: their full name from the service plan below when there is one (spelled as there), else as said in the transcript, else null
-6. Create 3-6 chapter timestamps using ABSOLUTE TRANSCRIPT TIMESTAMPS
-
 Return JSON:
-- If sermon found: {{"sermon_found": true, "sermon_start": "HH:MM:SS", "sermon_end": "HH:MM:SS", "title": "...", "description": "...", "preacher": "Name or null", "chapters": [["50:00", "Intro"], ["55:00", "Main Point"], ...], "reason": "..."}}
-- If NO sermon: {{"sermon_found": false, "reason": "..."}}
+- sermon_found: true, sermon_start and sermon_end as ABSOLUTE TRANSCRIPT TIMESTAMPS without brackets (e.g. "58:10", "1:26:02"),
+  preacher: the main sermon's speaker (full name from the plan when there is one, spelled as there,
+  else as said in the transcript, else null), reason: one or two sentences on why this talk
+- If there is NO sermon: sermon_found false, the rest null, and reason says why
 {plan_section}
 TRANSCRIPT:
 {transcript}"""
 
-SERMON_SCHEMA = {
-    "type": "json_schema",
-    "json_schema": {
-        "name": "sermon_analysis",
-        "strict": True,
-        "schema": {
-            "type": "object",
-            "properties": {
-                "sermon_found": {"type": "boolean"},
-                "sermon_start": {"type": ["string", "null"]},
-                "sermon_end": {"type": ["string", "null"]},
-                "title": {"type": ["string", "null"]},
-                "description": {"type": ["string", "null"]},
-                "preacher": {"type": ["string", "null"]},
-                "reason": {"type": "string"},
-                "chapters": {
-                    "type": ["array", "null"],
-                    "items": {"type": "array", "items": {"type": "string"}},
-                },
-            },
-            # Strict mode wants every property listed; absent values are null.
-            "required": [
-                "sermon_found",
-                "sermon_start",
-                "sermon_end",
-                "title",
-                "description",
-                "preacher",
-                "reason",
-                "chapters",
-            ],
-            "additionalProperties": False,
-        },
-    },
-}
+WRITE_PROMPT = """Write the YouTube details for a sermon from a Youth Service.
+
+IMPORTANT: Respond ONLY in English, whatever language is spoken.
+
+The sermon runs from {start} to {end}. Preacher: {preacher}.
+{plan_section}
+Your tasks:
+1. A catchy YouTube title (3-7 words) - punchy, clickable (unless the plan gives the title)
+2. Exactly 3 sentences for the description - start with a rhetorical question that hooks the reader, then describe the themes naturally in an inviting tone
+3. 3-6 chapters as [timestamp, title] pairs, using the ABSOLUTE TIMESTAMPS from the transcript below without brackets, all between {start} and {end}; the first at {start}
+
+Return JSON: {{"title": "...", "description": "...", "chapters": [["{start}", "Intro"], ...]}}
+
+SERMON TRANSCRIPT:
+{transcript}"""
+
+# Tried in order for each call: the next one when an answer is missing or
+# doesn't make sense (see analysis.first_usable).
+DEFAULT_ANALYSIS_MODELS = "anthropic/claude-haiku-5.5,anthropic/claude-sonnet-5.5"
 
 CORS = {"Access-Control-Allow-Origin": "*"}
 
@@ -217,32 +203,36 @@ def transcribe(audio_path: str):
     return segments, full_text
 
 
-def analyze(segments: list, plan_context=None) -> dict:
-    """Ask the LLM to locate the sermon, with the church's service plan
-    when the app sent one. Returns the raw analysis dict."""
+def analysis_models():
+    raw = os.environ.get("ANALYSIS_MODELS", DEFAULT_ANALYSIS_MODELS)
+    return [m.strip() for m in raw.split(",") if m.strip()]
+
+
+def ask_model(model: str, prompt: str, schema: dict) -> dict:
+    """One OpenRouter call; the parsed JSON answer."""
     from openai import OpenAI
 
-    timestamped = format_transcript(segments)
-    prompt = build_analysis_prompt(ANALYSIS_PROMPT, timestamped, plan_context)
-
-    model_name = os.environ.get("ANALYSIS_MODEL", "anthropic/claude-sonnet-5.5")
-    print(f"[INFO] Analyzing transcript with {model_name}...")
-    # timeout=120 s, max_retries=1: a hung call raises APITimeoutError, which
-    # run_analysis_safely reports as analysis_error with the transcript kept.
+    # timeout=120 s, max_retries=1: a hung call raises APITimeoutError, and
+    # first_usable moves on to the next model.
     client = OpenAI(**openrouter_client_kwargs(os.environ["OPENROUTER_API_KEY"]))
-
     message = client.chat.completions.create(
-        model=model_name,
-        max_tokens=2048,
-        response_format=SERMON_SCHEMA,
-        messages=[
-            {"role": "user", "content": prompt}
-        ],
+        model=model,
+        max_tokens=8000,
+        response_format=schema,
+        messages=[{"role": "user", "content": prompt}],
     )
-
     if not message.choices:
         raise ValueError("Analysis model returned no choices")
     return parse_analysis(message.choices[0].message.content)
+
+
+def analyze(segments: list, plan_context=None) -> dict:
+    """Find the sermon, then write about it, with the church's service plan
+    when the app sent one. Returns the raw analysis dict."""
+    models = analysis_models()
+    print(f"[INFO] Analyzing transcript with {', '.join(models)}...")
+    return analyze_in_two_steps(segments, plan_context, ask_model,
+                                FIND_PROMPT, WRITE_PROMPT, models)
 
 
 @app.function(

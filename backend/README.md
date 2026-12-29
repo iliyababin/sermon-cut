@@ -39,7 +39,7 @@ All optional, all set as extra keys on the same secret:
 | Key | Default | Purpose |
 |---|---|---|
 | `OPENROUTER_API_KEY` | — | **required** |
-| `ANALYSIS_MODEL` | `anthropic/claude-sonnet-5.5` | any OpenRouter model id |
+| `ANALYSIS_MODELS` | `anthropic/claude-haiku-5.5,anthropic/claude-sonnet-5.5` | OpenRouter model ids, tried in order for each call (the next one when an answer is missing or doesn't make sense) |
 | `WHISPER_MODEL` | `large-v3-turbo` | any faster-whisper model |
 | `API_TOKEN` | unset | if set, callers must send `Authorization: Bearer <token>` |
 
@@ -48,15 +48,18 @@ To change one, recreate the secret with every key you want:
 ```bash
 modal secret create openrouter-api-key --force \
   OPENROUTER_API_KEY=sk-or-v1-... \
-  ANALYSIS_MODEL=anthropic/claude-sonnet-5.5
+  ANALYSIS_MODELS=anthropic/claude-haiku-5.5,anthropic/claude-sonnet-5.5
 ```
 
 **On `API_TOKEN`:** leave it unset and the endpoint is public — anyone with the
 URL can spend your GPU time and OpenRouter credit. Set it, then put the same
 value in the desktop app's **Modal API Key** field.
 
-To retarget the analysis at a different kind of service, edit
-`ANALYSIS_PROMPT` in `app.py`. It's a single module-level constant.
+The analysis is two calls. `FIND_PROMPT` reads the whole transcript and says
+where the main sermon is and who preached; `WRITE_PROMPT` reads only that
+sermon and writes its title, description and chapters. Both get the church's
+Planning Center plan when the app sends one. To retarget the analysis at a
+different kind of service, edit those two constants in `app.py`.
 
 ## API
 
@@ -113,4 +116,4 @@ returns. GPU containers can be preempted at any time: Modal reruns
 The request has a 45-minute timeout (the app waits up to 55), each GPU try 20. The default Whisper model is baked into
 the image at build time (a `WHISPER_MODEL` override downloads on first use) and
 loaded once per container; back-to-back requests reuse a warm container. A ~90-minute service is
-a few minutes of GPU time plus one Sonnet call over the transcript.
+a few minutes of GPU time plus two Haiku calls (about half a cent).

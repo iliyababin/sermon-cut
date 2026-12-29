@@ -14,9 +14,15 @@ from analysis import (  # noqa: E402
     OPENROUTER_MAX_RETRIES,
     OPENROUTER_TIMEOUT_SECONDS,
     MAX_PLAN_CONTEXT,
+    FIND_SCHEMA,
+    MIN_SERMON_SECONDS,
+    WRITE_SCHEMA,
     BodyTooLarge,
-    build_analysis_prompt,
+    analyze_in_two_steps,
+    build_prompt,
     build_response,
+    chapters_within,
+    find_problem,
     clean_plan_context,
     declared_length,
     format_timestamp,
@@ -169,40 +175,187 @@ class BuildResponseTests(unittest.TestCase):
         self.assertEqual(body["analysis_error"], "boom")
 
 
-class PlanPromptTests(unittest.TestCase):
-    TEMPLATE = 'Find the sermon. Return {{"preacher": "..."}}.\n{plan_section}\nTRANSCRIPT:\n{transcript}'
-    PLAN = 'Youth Service, Tuesday December 22 2026, 7:30 PM\n- Main Sermon | Peter Sample "The Light {That} Came"'
+def app_prompt(name):
+    """A prompt template from app.py, read without importing modal."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py"), encoding="utf-8") as f:
+        app = f.read()
+    return app.split(f'{name} = """', 1)[1].split('"""', 1)[0]
 
-    def test_without_a_plan_the_prompt_is_as_before(self):
+
+PLAN = 'Youth Service, Tuesday December 22 2026, 7:30 PM\n- Main Sermon | Peter Sample "The Light {That} Came"'
+
+
+def service(minutes=100):
+    """A transcript with one segment a minute."""
+    return [{"start": m * 60.0, "end": m * 60.0 + 59, "text": f" line {m}"} for m in range(minutes)]
+
+
+class FakeModels:
+    """Stands in for ask_model: answers per (model, step) from a table,
+    and records the prompts."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.calls = []
+
+    def __call__(self, model, prompt, schema):
+        step = "find" if schema is FIND_SCHEMA else "write"
+        self.calls.append((model, step, prompt))
+        answer = self.answers.get((model, step))
+        if isinstance(answer, Exception):
+            raise answer
+        if answer is None:
+            raise ValueError("Analysis model returned no content")
+        return dict(answer)
+
+
+FOUND = {"sermon_found": True, "sermon_start": "1:00:00", "sermon_end": "1:30:00",
+         "preacher": "Peter Sample", "reason": "the Main Sermon"}
+WRITTEN = {"title": " The Light That Came ", "description": " Why? Because. Amen. ",
+           "chapters": [["1:00:00", "Intro"], ["30:00", "too early"], ["1:10:00", "Main"], ["1:45:00", "too late"]]}
+
+
+def quietly(fn, *args):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return fn(*args)
+
+
+class PlanPromptTests(unittest.TestCase):
+    def test_without_a_plan_there_is_no_plan_section(self):
         for plan in [None, "", "   ", 42, ["x"]]:
             with self.subTest(plan=plan):
-                prompt = build_analysis_prompt(self.TEMPLATE, "[00:00] Hi\n", plan)
-                self.assertEqual(prompt, 'Find the sermon. Return {"preacher": "..."}.\n\nTRANSCRIPT:\n[00:00] Hi\n')
-                self.assertNotIn("SERVICE PLAN", prompt)
-
-    def test_with_a_plan_it_comes_before_the_transcript(self):
-        prompt = build_analysis_prompt(self.TEMPLATE, "[00:00] Hi\n", self.PLAN)
-        self.assertIn("SERVICE PLAN", prompt)
-        self.assertIn('Peter Sample "The Light {That} Came"', prompt)
-        self.assertIn("Main Sermon", prompt)
-        self.assertIn("spelled", prompt)
-        self.assertLess(prompt.index("Peter Sample"), prompt.index("TRANSCRIPT:"))
-        self.assertTrue(prompt.endswith("TRANSCRIPT:\n[00:00] Hi\n"))
+                prompt = build_prompt("A {plan_section}B {transcript}", "PLAN: {plan}", plan, transcript="t")
+                self.assertEqual(prompt, "A B t")
 
     def test_the_plan_is_capped(self):
         self.assertEqual(len(clean_plan_context("x" * (MAX_PLAN_CONTEXT + 500))), MAX_PLAN_CONTEXT)
         self.assertEqual(clean_plan_context("  plan  "), "plan")
         self.assertIsNone(clean_plan_context(None))
 
-    def test_the_real_prompt_has_a_place_for_the_plan(self):
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py"), encoding="utf-8") as f:
-            app = f.read()
-        prompt = app.split('ANALYSIS_PROMPT = """', 1)[1].split('"""', 1)[0]
-        self.assertIn("{plan_section}", prompt)
-        self.assertLess(prompt.index("{plan_section}"), prompt.index("{transcript}"))
-        # Formats with and without a plan (no stray braces).
-        build_analysis_prompt(prompt, "t", None)
-        build_analysis_prompt(prompt, "t", self.PLAN)
+    def test_both_real_prompts_take_the_plan_before_the_transcript(self):
+        for name in ["FIND_PROMPT", "WRITE_PROMPT"]:
+            with self.subTest(prompt=name):
+                prompt = app_prompt(name)
+                self.assertLess(prompt.index("{plan_section}"), prompt.index("{transcript}"))
+
+    def test_both_calls_get_the_plan(self):
+        models = FakeModels({("a", "find"): FOUND, ("a", "write"): WRITTEN})
+        quietly(analyze_in_two_steps, service(), PLAN, models, app_prompt("FIND_PROMPT"), app_prompt("WRITE_PROMPT"), ["a"])
+        (_, _, find), (_, _, write) = models.calls
+        for prompt in (find, write):
+            self.assertIn('Peter Sample "The Light {That} Came"', prompt)
+            self.assertLess(prompt.index("Peter Sample"), prompt.index("TRANSCRIPT:"))
+        self.assertIn("Main Sermon", find)
+        self.assertIn("use it as the YouTube title", write)
+
+    def test_without_a_plan_neither_call_mentions_one(self):
+        models = FakeModels({("a", "find"): FOUND, ("a", "write"): WRITTEN})
+        quietly(analyze_in_two_steps, service(), None, models, app_prompt("FIND_PROMPT"), app_prompt("WRITE_PROMPT"), ["a"])
+        for _, _, prompt in models.calls:
+            self.assertNotIn("SERVICE PLAN for this recording", prompt)
+
+
+class TwoStepTests(unittest.TestCase):
+    FIND_T = "find {plan_section}{transcript}"
+    WRITE_T = "write {start}-{end} by {preacher} {plan_section}{transcript}"
+
+    def run_steps(self, answers, models=("fast", "strong"), segments=None):
+        fake = FakeModels(answers)
+        analysis = quietly(analyze_in_two_steps, segments or service(), None, fake, self.FIND_T, self.WRITE_T, list(models))
+        return analysis, fake.calls
+
+    def test_find_then_write_in_the_old_shape(self):
+        analysis, calls = self.run_steps({("fast", "find"): FOUND, ("fast", "write"): WRITTEN})
+        self.assertEqual([(m, s) for m, s, _ in calls], [("fast", "find"), ("fast", "write")])
+        sa = build_response(SEGMENTS, "t", analysis)["sermon_analysis"]
+        self.assertEqual(sa, {
+            "sermon_start": 3600, "sermon_end": 5400, "title": "The Light That Came",
+            "description": "Why? Because. Amen.", "preacher": "Peter Sample",
+            "chapters": [{"time": 3600, "title": "Intro"}, {"time": 4200, "title": "Main"}],
+        })
+
+    def test_the_write_call_reads_only_the_sermon(self):
+        _, calls = self.run_steps({("fast", "find"): FOUND, ("fast", "write"): WRITTEN})
+        write = calls[1][2]
+        self.assertTrue(write.startswith("write 1:00:00-1:30:00 by Peter Sample "))
+        self.assertIn("line 60", write)
+        self.assertIn("line 89", write)
+        self.assertNotIn("line 59\n", write)
+        self.assertNotIn("line 90", write)
+
+    def test_a_bad_find_answer_goes_to_the_next_model(self):
+        bad = [
+            {**FOUND, "sermon_end": "50:00"},                      # ends before it starts
+            {**FOUND, "sermon_end": "1:02:00"},                    # two minutes long
+            {**FOUND, "sermon_end": "3:00:00"},                    # after the recording
+            {**FOUND, "sermon_start": None},
+            ValueError("Analysis model returned no content"),
+        ]
+        for answer in bad:
+            with self.subTest(answer=answer):
+                analysis, calls = self.run_steps({("fast", "find"): answer, ("strong", "find"): FOUND,
+                                                  ("fast", "write"): WRITTEN})
+                self.assertEqual([(m, s) for m, s, _ in calls], [("fast", "find"), ("strong", "find"), ("fast", "write")])
+                self.assertEqual(analysis["sermon_start"], "1:00:00")
+
+    def test_no_sermon_is_checked_with_the_stronger_model(self):
+        none = {"sermon_found": False, "sermon_start": None, "sermon_end": None, "preacher": None, "reason": "music only"}
+        analysis, calls = self.run_steps({("fast", "find"): none, ("strong", "find"): FOUND, ("fast", "write"): WRITTEN})
+        self.assertEqual(analysis["sermon_end"], "1:30:00")
+        analysis, calls = self.run_steps({("fast", "find"): none, ("strong", "find"): none})
+        self.assertEqual([(m, s) for m, s, _ in calls], [("fast", "find"), ("strong", "find")])
+        self.assertIs(analysis["sermon_found"], False)
+        # The stronger model failing keeps the first "no sermon".
+        analysis, _ = self.run_steps({("fast", "find"): none, ("strong", "find"): RuntimeError("502")})
+        self.assertEqual(build_response(SEGMENTS, "t", analysis)["sermon_analysis"]["reason"], "music only")
+
+    def test_no_usable_find_answer_fails_the_analysis(self):
+        def boom():
+            self.run_steps({("fast", "find"): {**FOUND, "sermon_end": None}, ("strong", "find"): RuntimeError("502")})
+        with self.assertRaisesRegex(ValueError, "No usable find answer: RuntimeError: 502"):
+            boom()
+
+    def test_a_bad_write_answer_goes_to_the_next_model(self):
+        analysis, calls = self.run_steps({("fast", "find"): FOUND, ("fast", "write"): {**WRITTEN, "title": "  "},
+                                          ("strong", "write"): {**WRITTEN, "title": "Strong"}})
+        self.assertEqual([(m, s) for m, s, _ in calls][-2:], [("fast", "write"), ("strong", "write")])
+        self.assertEqual(analysis["title"], "Strong")
+
+    def test_a_failed_write_keeps_the_cut(self):
+        analysis, _ = self.run_steps({("fast", "find"): FOUND})
+        sa = build_response(SEGMENTS, "t", analysis)["sermon_analysis"]
+        self.assertEqual((sa["sermon_start"], sa["sermon_end"], sa["preacher"]), (3600, 5400, "Peter Sample"))
+        self.assertIsNone(sa["title"])
+        self.assertIsNone(sa["description"])
+        self.assertIsNone(sa["chapters"])
+
+    def test_times_copied_with_brackets_are_read(self):
+        self.assertEqual(parse_time_to_seconds("[58:10]"), 3490)
+        self.assertEqual(parse_time_to_seconds(" [1:26:02] "), 5162)
+        self.assertIsNone(find_problem({**FOUND, "sermon_start": "[1:00:00]", "sermon_end": "[1:30:00]"}, 6000))
+        self.assertEqual(chapters_within([["[1:00:00]", "Intro"]], 3600, 5400), [["[1:00:00]", "Intro"]])
+
+    def test_find_problems(self):
+        self.assertIsNone(find_problem(FOUND, 6000))
+        self.assertIsNone(find_problem({"sermon_found": False}, 6000))
+        self.assertIn("only", find_problem({**FOUND, "sermon_end": "1:04:59"}, 6000))
+        self.assertIsNone(find_problem({**FOUND, "sermon_end": "1:05:00"}, 6000))
+        self.assertEqual(MIN_SERMON_SECONDS, 300)
+        # A minute past the last segment is fine (the end of its speech).
+        self.assertIsNone(find_problem({**FOUND, "sermon_end": "1:40:59"}, 6000))
+
+    def test_chapters_outside_the_sermon_are_dropped(self):
+        self.assertEqual(chapters_within([["59:40", "a"], ["59:20", "b"], ["1:29:59", "c"], ["1:30:00", "d"], "x", ["?", "e"]], 3600, 5400),
+                         [["59:40", "a"], ["1:29:59", "c"]])
+        self.assertIsNone(chapters_within(None, 0, 1))
+        self.assertIsNone(chapters_within([["9:00", "late"]], 0, 60))
+
+    def test_schemas_are_strict(self):
+        for schema in (FIND_SCHEMA, WRITE_SCHEMA):
+            inner = schema["json_schema"]["schema"]
+            self.assertTrue(schema["json_schema"]["strict"])
+            self.assertEqual(sorted(inner["required"]), sorted(inner["properties"]))
+            self.assertFalse(inner["additionalProperties"])
 
 
 class RunAnalysisSafelyTests(unittest.TestCase):

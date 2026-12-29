@@ -36,7 +36,8 @@ def parse_time_to_seconds(time_str):
         return None
     if isinstance(time_str, (int, float)):
         return int(time_str) if time_str >= 0 else None
-    parts = str(time_str).strip().split(":")
+    # Models sometimes copy a time as the transcript shows it: "[58:10]".
+    parts = str(time_str).strip().strip("[]").strip().split(":")
     if not parts or len(parts) > 3:
         return None
     try:
@@ -134,7 +135,8 @@ def shape_analysis(analysis: dict) -> dict:
 # longer is cut here too.
 MAX_PLAN_CONTEXT = 4096
 
-PLAN_SECTION = """
+# Where `{plan_section}` goes in the find prompt.
+FIND_PLAN_SECTION = """
 THE CHURCH'S SERVICE PLAN for this recording, from Planning Center (who was
 scheduled to speak, and the order of service; songs left out):
 ---
@@ -142,12 +144,22 @@ scheduled to speak, and the order of service; songs left out):
 ---
 Use the plan to tell which talk is the main sermon: an item called "Main
 Sermon" (or the plan's equivalent, e.g. "Проповедь") marks the one to cut
-when there are several. Take the preacher's full name from the plan, spelled
-exactly as there, and the sermon title if the plan gives one (as a hint for
-the YouTube title, which still follows the rules above). The plan doesn't say
-when things happened: sermon_start, sermon_end and chapters still come only
-from the transcript's timestamps. If the plan and the transcript disagree
-about who spoke, trust the transcript.
+when there are several, even if another talk is longer. Take the preacher's
+full name from the plan, spelled exactly as there. The plan doesn't say when
+things happened: sermon_start and sermon_end come only from the transcript's
+timestamps. If the plan and the transcript disagree about who spoke, trust
+the transcript.
+"""
+
+# Where `{plan_section}` goes in the write prompt.
+WRITE_PLAN_SECTION = """
+THE CHURCH'S SERVICE PLAN for this recording, from Planning Center (songs
+left out):
+---
+{plan}
+---
+If the plan gives this sermon's title, use it as the YouTube title (fix only
+its spelling and capitalisation). Spell names as the plan does.
 """
 
 
@@ -160,12 +172,177 @@ def clean_plan_context(raw):
     return text or None
 
 
-def build_analysis_prompt(template: str, transcript: str, plan_context=None) -> str:
-    """The analysis prompt: `template` with the transcript, and the plan's
-    section where it says `{plan_section}` (nothing there without a plan)."""
+def build_prompt(template: str, section: str, plan_context=None, **fields) -> str:
+    """`template` filled with `fields`, and the plan's `section` where it says
+    `{plan_section}` (nothing there without a plan)."""
     plan = clean_plan_context(plan_context)
-    section = PLAN_SECTION.format(plan=plan) if plan else ""
-    return template.format(transcript=transcript, plan_section=section)
+    plan_section = section.format(plan=plan) if plan else ""
+    return template.format(plan_section=plan_section, **fields)
+
+
+# --- Two calls: find the sermon, then write about it -----------------------
+
+def _nullable(kind):
+    return {"type": [kind, "null"]}
+
+
+FIND_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "sermon_location",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "sermon_found": {"type": "boolean"},
+                "sermon_start": _nullable("string"),
+                "sermon_end": _nullable("string"),
+                "preacher": _nullable("string"),
+                "reason": {"type": "string"},
+            },
+            # Strict mode wants every property listed; absent values are null.
+            "required": ["sermon_found", "sermon_start", "sermon_end", "preacher", "reason"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+WRITE_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "sermon_details",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "description": {"type": "string"},
+                "chapters": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+            "required": ["title", "description", "chapters"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+# A "sermon" shorter than this is a wrong answer (an opening word, a prayer).
+MIN_SERMON_SECONDS = 5 * 60
+# Chapters may start a little before the cut (it snaps to a keyframe).
+CHAPTER_SLACK_SECONDS = 30
+
+
+def find_problem(found: dict, duration: float):
+    """Why a find answer can't be used, or None. A "no sermon" answer is
+    usable (it is checked with the fallback model by the caller)."""
+    if found.get("sermon_found") is False:
+        return None
+    start = parse_time_to_seconds(found.get("sermon_start"))
+    end = parse_time_to_seconds(found.get("sermon_end"))
+    if start is None or end is None:
+        return f"no sermon start or end ({found.get('sermon_start')!r} to {found.get('sermon_end')!r})"
+    if end <= start:
+        return f"the sermon ends ({end}s) before it starts ({start}s)"
+    if end > duration + 60:
+        return f"the sermon ends ({end}s) after the recording ({int(duration)}s)"
+    if end - start < MIN_SERMON_SECONDS:
+        return f"the sermon is only {end - start}s long"
+    return None
+
+
+def write_problem(written: dict):
+    """Why a write answer can't be used, or None."""
+    title = written.get("title")
+    if not isinstance(title, str) or not title.strip():
+        return "no title"
+    description = written.get("description")
+    if not isinstance(description, str) or not description.strip():
+        return "no description"
+    return None
+
+
+def sermon_segments(segments, start: int, end: int):
+    """The segments that overlap the sermon."""
+    return [s for s in segments if s["end"] > start and s["start"] < end]
+
+
+def chapters_within(raw, start: int, end: int):
+    """The chapters (as [time, title] pairs) that fall inside the sermon."""
+    if not isinstance(raw, list):
+        return None
+    kept = []
+    for ch in raw:
+        if not isinstance(ch, (list, tuple)) or len(ch) < 2:
+            continue
+        time = parse_time_to_seconds(ch[0])
+        if time is None or time < start - CHAPTER_SLACK_SECONDS or time >= end:
+            continue
+        kept.append([ch[0], ch[1]])
+    return kept or None
+
+
+def first_usable(ask, models, prompt, schema, problem_of, step: str):
+    """Ask each model in turn until one gives a usable answer. Returns
+    (answer, model). Raises ValueError with the last problem when none does.
+    A "no sermon" find answer from all but the last model counts as a
+    problem, so the stronger model confirms it."""
+    last, no_sermon = None, None
+    for i, model in enumerate(models):
+        try:
+            answer = ask(model, prompt, schema)
+            problem = problem_of(answer)
+            if problem is None and step == "find" and answer.get("sermon_found") is False \
+                    and i < len(models) - 1:
+                no_sermon = (answer, model)
+                problem = "no sermon found"
+        except Exception as e:  # noqa: BLE001 — try the next model
+            problem = f"{type(e).__name__}: {e}"
+        if problem is None:
+            return answer, model
+        print(f"[WARN] {step} with {model}: {problem}")
+        last = problem
+    if no_sermon:
+        # The stronger model couldn't answer: keep the earlier "no sermon".
+        return no_sermon
+    raise ValueError(f"No usable {step} answer: {last}")
+
+
+def analyze_in_two_steps(segments, plan_context, ask, find_template, write_template, models):
+    """Find the sermon (whole transcript, plan), then write its title,
+    description and chapters (the sermon's transcript only, plan). `ask`
+    is `(model, prompt, schema) -> dict`; `models` are tried in order.
+    Returns one analysis dict in the shape `shape_analysis` reads. A failed
+    write keeps the cut: title, description and chapters are then null."""
+    duration = segments[-1]["end"] if segments else 0
+    find_prompt = build_prompt(find_template, FIND_PLAN_SECTION, plan_context,
+                               transcript=format_transcript(segments))
+    found, find_model = first_usable(ask, models, find_prompt, FIND_SCHEMA,
+                                     lambda a: find_problem(a, duration), "find")
+    print(f"[INFO] Found the sermon with {find_model}")
+    if found.get("sermon_found") is False:
+        return found
+
+    start = parse_time_to_seconds(found["sermon_start"])
+    end = parse_time_to_seconds(found["sermon_end"])
+    preacher = found.get("preacher") if isinstance(found.get("preacher"), str) else None
+    write_prompt = build_prompt(
+        write_template, WRITE_PLAN_SECTION, plan_context,
+        start=format_timestamp(start), end=format_timestamp(end),
+        preacher=preacher or "unknown",
+        transcript=format_transcript(sermon_segments(segments, start, end)))
+    analysis = {**found, "title": None, "description": None, "chapters": None}
+    try:
+        written, write_model = first_usable(ask, models, write_prompt, WRITE_SCHEMA,
+                                            write_problem, "write")
+    except ValueError as e:
+        print(f"[WARN] Keeping the cut without a title: {e}")
+        return analysis
+    print(f"[INFO] Wrote the details with {write_model}")
+    analysis.update(title=written["title"].strip(), description=written["description"].strip(),
+                    chapters=chapters_within(written.get("chapters"), start, end))
+    return analysis
 
 
 def build_response(segments, text, analysis, analysis_error=None) -> dict:

@@ -349,12 +349,14 @@ fn check_render_key(dir: &Path, data: &VideoData, source: &str, template_version
 const STALE_RENDER: &str = "The title, speaker, logo or image changed while the thumbnail was being drawn. It will be drawn again.";
 
 /// Which file to send to YouTube as the thumbnail (see `begin_upload`).
+/// Also says what the file is: its source and, when it's a render, that
+/// render's key (what gets recorded as on YouTube).
 pub(super) fn resolve_thumbnail(
     dir: &Path,
     data: &VideoData,
     source: Option<&str>,
     render_key: Option<&str>,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<(PathBuf, SentThumbnail)>, String> {
     let source = match source {
         Some(s) => {
             let id = source_id(s).filter(|id| data.thumbnail_options.contains(id));
@@ -366,10 +368,13 @@ pub(super) fn resolve_thumbnail(
     let render = data
         .render_for(&source)
         .filter(|r| render_key.is_none_or(|k| k == r.render_key))
-        .map(|r| dir.join(&r.file))
-        .filter(|p| p.is_file());
-    let path = render.unwrap_or_else(|| dir.join(&source));
-    Ok(path.is_file().then_some(path))
+        .map(|r| (dir.join(&r.file), r.render_key.clone()))
+        .filter(|(p, _)| p.is_file());
+    let (path, render_key) = match render {
+        Some((path, key)) => (path, Some(key)),
+        None => (dir.join(&source), None),
+    };
+    Ok(path.is_file().then_some((path, SentThumbnail { source, render_key })))
 }
 
 /// Resolve a path the frontend sent back to a file directly inside `dir`.

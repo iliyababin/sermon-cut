@@ -68,7 +68,7 @@ pub enum EntryStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UploadRecord {
     pub url: String,
     pub uploaded_at: String,
@@ -85,6 +85,38 @@ pub struct UploadRecord {
     /// What didn't work after the upload (thumbnail, captions, playlist).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<crate::upload::UploadWarning>,
+    /// What YouTube has, as Sermon Cut last set it, for "Update on
+    /// YouTube". Empty for uploads from before it was kept.
+    #[serde(default, skip_serializing_if = "OnYouTube::is_unknown")]
+    pub on_youtube: OnYouTube,
+}
+
+/// The title, description and thumbnail a video on YouTube has, as far as
+/// Sermon Cut knows. `None` is unknown (an older upload, or a step that
+/// didn't work), and the review then offers to send the current ones.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OnYouTube {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<SentThumbnail>,
+}
+
+impl OnYouTube {
+    pub fn is_unknown(&self) -> bool {
+        *self == OnYouTube::default()
+    }
+}
+
+/// The thumbnail option sent (by its source file name, docs/INVARIANTS.md
+/// #7) and the key of the render sent; no key when the plain image went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentThumbnail {
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_key: Option<String>,
 }
 
 /// One video in library.json.

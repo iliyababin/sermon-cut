@@ -473,6 +473,7 @@ mod tests {
             playlist_id: None,
             video_id: None,
             warnings: vec![],
+            ..Default::default()
         });
         lib.offer_auto_upload(&state, &id).await;
         // It waits, saying why.

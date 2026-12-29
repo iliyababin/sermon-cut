@@ -16,7 +16,7 @@ impl Library {
         let (busy, paths, entry, data) = self.begin_op(id).await?;
         // Uploaded by hand: no countdown left to run.
         self.inner().auto_uploads.remove(id);
-        type Prepared = (PathBuf, Option<(PathBuf, Vec<u8>)>, Option<Vec<crate::state::TranscriptSegment>>);
+        type Prepared = (PathBuf, Option<(PathBuf, Vec<u8>, SentThumbnail)>, Option<Vec<crate::state::TranscriptSegment>>);
         let (video, hash) = (id.to_string(), entry.fingerprint.hash.clone());
         let file_name = entry.file_name.clone();
         let prepare = move || -> Result<Prepared, String> {
@@ -26,9 +26,9 @@ impl Library {
                 None => paths.original(&file_name)?,
             };
             let thumbnail = match resolve_thumbnail(&dir, &data, thumbnail_source.as_deref(), render_key.as_deref())? {
-                Some(p) => {
+                Some((p, sent)) => {
                     let bytes = std::fs::read(&p).map_err(|e| format!("Couldn't read the thumbnail: {}", e))?;
-                    Some((p, bytes))
+                    Some((p, bytes, sent))
                 }
                 None => None,
             };
@@ -40,11 +40,16 @@ impl Library {
         let cancel = CancellationToken::new();
         let active = ActiveUpload { percent: 0, cancel: cancel.clone() };
         self.inner().uploads.insert(id.to_string(), active);
-        let (thumbnail_path, thumbnail_data) = thumbnail.unzip();
+        let (thumbnail_path, thumbnail_data, thumbnail_sent) = match thumbnail {
+            Some((path, data, sent)) => (Some(path), Some(data), Some(sent)),
+            None => (None, None, None),
+        };
         Ok(UploadJob {
             video_path,
             thumbnail_path,
             thumbnail_data,
+            thumbnail_sent,
+            metadata: None,
             segments,
             file_hash: entry.fingerprint.hash.clone(),
             cancel,
@@ -118,6 +123,7 @@ impl Library {
                 playlist_id: options.playlist_id.clone(),
                 video_id: Some(video_id.to_string()),
                 warnings: Vec::new(),
+                on_youtube: OnYouTube::default(),
             });
         }
         e.upload_session = None;
@@ -127,7 +133,8 @@ impl Library {
     }
 
     /// End an upload; with an outcome it succeeded. Its record (made by
-    /// `record_upload` when the video went up) gets the warnings.
+    /// `record_upload` when the video went up) gets the warnings and what
+    /// YouTube now has (`on_youtube`).
     pub fn finish_upload(&self, id: &str, job: UploadJob<'_>, outcome: Option<&UploadOutcome>, options: &UploadOptions) {
         if let Some(outcome) = outcome {
             self.record_upload(id, &job.file_hash, options, &outcome.video_id);
@@ -138,6 +145,7 @@ impl Library {
         if let Ok(e) = g.entry_mut(id) {
             if let Some(rec) = e.uploads.iter_mut().rev().find(|u| u.video_id.as_deref() == Some(&outcome.video_id)) {
                 rec.warnings = outcome.warnings.clone();
+                job.record_on_youtube(outcome, &mut rec.on_youtube);
             }
         }
         g.save_logged();
@@ -154,12 +162,12 @@ impl Library {
     }
 
     /// For "Set thumbnail again": the last upload's YouTube id and the
-    /// thumbnail to send (the selected one), with the video marked busy.
-    /// Finish with `finish_thumbnail_retry`.
-    pub async fn begin_thumbnail_retry(&self, id: &str) -> Result<(String, PathBuf, BusyGuard<'_>), String> {
+    /// thumbnail to send (the selected one) and what it is, with the video
+    /// marked busy. Finish with `finish_thumbnail_retry`.
+    pub async fn begin_thumbnail_retry(&self, id: &str) -> Result<(String, PathBuf, SentThumbnail, BusyGuard<'_>), String> {
         let (busy, paths, entry, data) = self.begin_op(id).await?;
         let video = id.to_string();
-        let prepare = move || -> Result<(String, PathBuf), String> {
+        let prepare = move || -> Result<(String, PathBuf, SentThumbnail), String> {
             let video_id = entry
                 .uploads
                 .last()
@@ -168,23 +176,26 @@ impl Library {
                 .clone()
                 .ok_or("This upload was made by an older version of Sermon Cut. Set the thumbnail in YouTube Studio instead.")?;
             let dir = paths.video_dir(&video)?;
-            let thumbnail = resolve_thumbnail(&dir, &data, None, None)?.ok_or("This video has no thumbnail to send.")?;
-            Ok((video_id, thumbnail))
+            let (thumbnail, sent) = resolve_thumbnail(&dir, &data, None, None)?.ok_or("This video has no thumbnail to send.")?;
+            Ok((video_id, thumbnail, sent))
         };
-        let (video_id, thumbnail) = blocking(prepare).await??;
-        Ok((video_id, thumbnail, busy))
+        let (video_id, thumbnail, sent) = blocking(prepare).await??;
+        Ok((video_id, thumbnail, sent, busy))
     }
 
-    /// After "Set thumbnail again": on success the thumbnail warning goes.
+    /// After "Set thumbnail again": on success (`set`: what was sent) the
+    /// thumbnail warning goes and the thumbnail is recorded as on YouTube.
     /// Returns the upload's remaining warnings.
-    pub fn finish_thumbnail_retry(&self, busy: BusyGuard<'_>, id: &str, video_id: &str, ok: bool) -> Vec<UploadWarning> {
+    pub fn finish_thumbnail_retry(&self, busy: BusyGuard<'_>, id: &str, video_id: &str, set: Option<SentThumbnail>) -> Vec<UploadWarning> {
         drop(busy);
+        let ok = set.is_some();
         let mut g = self.inner();
         let mut remaining = Vec::new();
         if let Ok(e) = g.entry_mut(id) {
             if let Some(rec) = e.uploads.iter_mut().rev().find(|u| u.video_id.as_deref() == Some(video_id)) {
-                if ok {
+                if let Some(sent) = set {
                     rec.warnings.retain(|w| w.kind != WarningKind::Thumbnail);
+                    rec.on_youtube.thumbnail = Some(sent);
                 }
                 remaining = rec.warnings.clone();
             }
@@ -193,6 +204,16 @@ impl Library {
             g.save_logged();
         }
         remaining
+    }
+
+    /// Record a title and description set by `youtube_update_metadata`.
+    pub fn record_metadata_on_youtube(&self, id: &str, youtube_id: &str, title: &str, description: &str) {
+        let mut g = self.inner();
+        let Ok(e) = g.entry_mut(id) else { return };
+        let Some(rec) = e.uploads.iter_mut().rev().find(|u| u.video_id.as_deref() == Some(youtube_id)) else { return };
+        rec.on_youtube.title = Some(title.to_string());
+        rec.on_youtube.description = Some(description.to_string());
+        g.save_logged();
     }
 
     /// Smoke-test hook: pretend an upload is running (nothing is sent).
@@ -239,11 +260,41 @@ pub struct UploadJob<'a> {
     pub thumbnail_path: Option<PathBuf>,
     /// The thumbnail as it was when the upload started.
     pub thumbnail_data: Option<Vec<u8>>,
+    /// What the thumbnail is (recorded as on YouTube once it's set).
+    pub thumbnail_sent: Option<SentThumbnail>,
+    /// The title and description sent, set by the caller; recorded as on
+    /// YouTube when the upload finishes.
+    pub metadata: Option<(String, String)>,
     pub segments: Option<Vec<crate::state::TranscriptSegment>>,
     pub file_hash: String,
     pub cancel: CancellationToken,
     /// The video stays busy until the job is finished or dropped.
     _busy: BusyGuard<'a>,
+}
+
+impl UploadJob<'_> {
+    /// What the finished upload left on YouTube. An earlier upload that
+    /// turned out finished (`outcome.earlier`) has the title and
+    /// description it was made with, unknown here; an earlier cut wasn't
+    /// given this one's thumbnail either. A thumbnail with a warning wasn't
+    /// set.
+    fn record_on_youtube(&self, outcome: &UploadOutcome, on: &mut OnYouTube) {
+        let earlier = outcome.earlier.as_ref();
+        if earlier.is_some_and(|e| e.new_cut) {
+            return;
+        }
+        if earlier.is_none() {
+            if let Some((title, description)) = &self.metadata {
+                on.title = Some(title.clone());
+                on.description = Some(description.clone());
+            }
+        }
+        if outcome.warnings.iter().any(|w| w.kind == WarningKind::Thumbnail) {
+            on.thumbnail = None;
+        } else if let Some(sent) = &self.thumbnail_sent {
+            on.thumbnail = Some(sent.clone());
+        }
+    }
 }
 
 /// The upload session kept on a library entry.
@@ -461,17 +512,21 @@ mod tests {
         let job = lib.begin_upload(&id, None, None).await.unwrap();
         lib.finish_upload(&id, job, Some(&outcome("vid9", vec![thumb.clone(), captions.clone()])), &public());
 
-        let (video_id, path, busy) = lib.begin_thumbnail_retry(&id).await.unwrap();
+        let (video_id, path, sent, busy) = lib.begin_thumbnail_retry(&id).await.unwrap();
         assert_eq!(video_id, "vid9");
         assert_eq!(path, dir.join("thumbnail_option_2.jpg"));
+        assert_eq!(sent, SentThumbnail { source: "thumbnail_option_2.jpg".into(), render_key: None });
         // Busy meanwhile.
         assert!(lib.begin_upload(&id, None, None).await.is_err());
-        // A failure keeps the warning.
-        assert_eq!(lib.finish_thumbnail_retry(busy, &id, &video_id, false), vec![thumb, captions.clone()]);
-        let (video_id, _, busy) = lib.begin_thumbnail_retry(&id).await.unwrap();
-        assert_eq!(lib.finish_thumbnail_retry(busy, &id, &video_id, true), vec![captions.clone()]);
+        // A failure keeps the warning, and nothing is known to be on YouTube.
+        assert_eq!(lib.finish_thumbnail_retry(busy, &id, &video_id, None), vec![thumb, captions.clone()]);
+        let v = lib.view(vec![]).videos.into_iter().find(|v| v.id == id).unwrap();
+        assert_eq!(v.uploads[0].on_youtube.thumbnail, None);
+        let (video_id, _, sent, busy) = lib.begin_thumbnail_retry(&id).await.unwrap();
+        assert_eq!(lib.finish_thumbnail_retry(busy, &id, &video_id, Some(sent.clone())), vec![captions.clone()]);
         let v = lib.view(vec![]).videos.into_iter().find(|v| v.id == id).unwrap();
         assert_eq!(v.uploads[0].warnings, vec![captions]);
+        assert_eq!(v.uploads[0].on_youtube.thumbnail, Some(sent));
         assert!(!v.busy);
     }
 
@@ -542,5 +597,39 @@ mod tests {
         let v = lib.view(vec![]).videos.into_iter().find(|v| v.id == id).unwrap();
         assert_eq!(v.uploads[0].privacy.as_deref(), Some("unlisted"));
         assert_eq!(v.uploads[0].playlist_id.as_deref(), Some("PL1"));
+    }
+
+    #[tokio::test]
+    async fn a_thumbnail_that_failed_at_upload_isnt_recorded() {
+        let (_t, lib, id, _dir) = processed_library();
+        let mut job = lib.begin_upload(&id, None, None).await.unwrap();
+        job.metadata = Some(("T".into(), "D".into()));
+        let warning = UploadWarning { kind: WarningKind::Thumbnail, message: "t".into() };
+        lib.finish_upload(&id, job, Some(&outcome("vid1", vec![warning])), &public());
+        let on = lib.detail(&id).unwrap().video.uploads[0].on_youtube.clone();
+        assert_eq!(on.thumbnail, None);
+        assert_eq!(on.title.as_deref(), Some("T"));
+    }
+
+    #[tokio::test]
+    async fn an_earlier_upload_keeps_its_metadata_unknown() {
+        let (_t, lib, id, _dir) = processed_library();
+        let mut job = lib.begin_upload(&id, None, None).await.unwrap();
+        job.metadata = Some(("T".into(), "D".into()));
+        let mut o = outcome("vid1", vec![]);
+        o.earlier = Some(crate::upload::client::EarlierUpload { new_cut: false, metadata_changed: true });
+        lib.finish_upload(&id, job, Some(&o), &public());
+        let on = lib.detail(&id).unwrap().video.uploads[0].on_youtube.clone();
+        assert_eq!((on.title, on.description), (None, None));
+        assert_eq!(on.thumbnail, Some(SentThumbnail { source: "thumbnail_option_2.jpg".into(), render_key: None }));
+    }
+
+    #[test]
+    fn old_records_load_with_nothing_known() {
+        let rec: UploadRecord =
+            serde_json::from_str(r#"{"url":"u","uploaded_at":"t","file_hash":"h","video_id":"v"}"#).unwrap();
+        assert!(rec.on_youtube.is_unknown());
+        // And an unknown one isn't written.
+        assert!(!serde_json::to_string(&rec).unwrap().contains("on_youtube"));
     }
 }

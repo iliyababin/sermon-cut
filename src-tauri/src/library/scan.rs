@@ -680,6 +680,7 @@ mod tests {
             playlist_id: None,
             video_id: None,
             warnings: vec![],
+            ..Default::default()
         });
         let mut entries = vec![e];
         let r = reconcile(&mut entries, &[ready("a.mp4", 20, 2, "h2")], &HashSet::new(), None);

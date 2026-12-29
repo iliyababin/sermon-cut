@@ -5,16 +5,19 @@ import {
   cancelUpload,
   errorMessage,
   forgetUploadSession,
+  getVideo,
   UPLOAD_CANCELLED,
   UPLOAD_CANCELLED_MAYBE_FINISHED,
   UPLOAD_CHECK_FAILED,
   UPLOAD_UNFINISHED,
   youtubeUpdateMetadata,
+  youtubeUpdateUpload,
   youtubeUploadVideo,
 } from "@/lib/tauri";
 import { youtubeTitle } from "@/lib/youtube";
 import { initialReviewState, reviewReducer } from "@/components/review/reviewMachine";
-import type { EarlierUpload, ThumbnailOption, UploadPrivacy, UploadWarning, VideoDetail } from "@/lib/types";
+import { differsFromYoutube, sentThumbnail, updateNotice } from "@/components/review/onYoutube";
+import type { EarlierUpload, OnYouTube, ThumbnailOption, UploadPrivacy, UploadWarning, VideoDetail } from "@/lib/types";
 
 const PRIVACY_LABELS: Record<UploadPrivacy, string> = {
   public: "Public",
@@ -30,6 +33,8 @@ interface UploadArgs {
   playlistId: string;
   youtubeDescription: string;
   keys: Record<string, string>;
+  /** The stored template renders, by option id. */
+  renders: Record<string, { key: string }>;
   selectedOption: ThumbnailOption | null;
   startTime: number;
   endTime: number;
@@ -46,6 +51,7 @@ export function useUpload({
   playlistId,
   youtubeDescription,
   keys,
+  renders,
   selectedOption,
   startTime,
   endTime,
@@ -221,10 +227,79 @@ export function useUpload({
       await youtubeUpdateMetadata(video.id, phase.youtubeId, youtubeTitle(title), youtubeDescription);
       setMetadataNotice("The title and description on YouTube are updated.");
       dispatch({ type: "dismissEarlier" });
+      void refreshOnYoutube(phase.youtubeId);
     } catch (err) {
       setMetadataNotice(`Couldn't update the title and description: ${errorMessage(err)}`);
     } finally {
       setUpdatingMetadata(false);
+    }
+  };
+
+  // What the done upload's video has on YouTube (its record's on_youtube),
+  // to offer "Update on YouTube" when the review differs from it.
+  const doneId = phase.kind === "done" ? phase.youtubeId : null;
+  const [onYoutube, setOnYoutube] = useState<{ youtubeId: string; on: OnYouTube } | null>(() => {
+    const last = video.uploads[video.uploads.length - 1];
+    return last?.video_id ? { youtubeId: last.video_id, on: last.on_youtube ?? {} } : null;
+  });
+  const refreshOnYoutube = async (youtubeId: string) => {
+    try {
+      const fresh = await getVideo(video.id);
+      const record = [...fresh.uploads].reverse().find((u) => u.video_id === youtubeId);
+      if (record) setOnYoutube({ youtubeId, on: record.on_youtube ?? {} });
+    } catch (err) {
+      console.error("Couldn't read the upload record:", err);
+    }
+  };
+  // Each upload that finishes here recorded what it sent: read it back.
+  const uploadsSeen = useRef(review.uploadCount);
+  useEffect(() => {
+    if (!doneId || review.uploadCount === uploadsSeen.current) return;
+    uploadsSeen.current = review.uploadCount;
+    void refreshOnYoutube(doneId);
+  }, [doneId, review.uploadCount]);
+
+  const wanted = {
+    title: youtubeTitle(title),
+    description: youtubeDescription,
+    thumbnail: sentThumbnail(selectedOption?.id, keys, renders),
+  };
+  const differs = differsFromYoutube(onYoutube && onYoutube.youtubeId === doneId ? onYoutube.on : null, wanted);
+  const [updatingOnYoutube, setUpdatingOnYoutube] = useState(false);
+  const [updateResult, setUpdateResult] = useState<{ ok: boolean; text: string } | null>(null);
+  // Shown for a video on YouTube (not while the notice about an earlier
+  // upload is open, which has its own choices) when something differs.
+  const canUpdateOnYoutube =
+    doneId !== null && phase.kind === "done" && !phase.earlier && (differs.thumbnail || differs.metadata);
+  // A change after an update starts afresh.
+  useEffect(() => {
+    if (canUpdateOnYoutube && !updatingOnYoutube) setUpdateResult((r) => (r?.ok ? null : r));
+  }, [canUpdateOnYoutube]);
+  const handleUpdateOnYoutube = async () => {
+    if (phase.kind !== "done" || !phase.youtubeId || updatingOnYoutube) return;
+    const youtubeId = phase.youtubeId;
+    setUpdatingOnYoutube(true);
+    setUpdateResult(null);
+    try {
+      await flush();
+      const source = selectedOption?.id;
+      const result = await youtubeUpdateUpload(
+        video.id,
+        youtubeId,
+        youtubeTitle(title),
+        youtubeDescription,
+        source,
+        source ? keys[source] : undefined
+      );
+      if (result.upload) {
+        setOnYoutube({ youtubeId, on: result.upload.on_youtube ?? {} });
+        dispatch({ type: "warnings", warnings: result.upload.warnings ?? [] });
+      }
+      setUpdateResult(updateNotice(result));
+    } catch (err) {
+      setUpdateResult({ ok: false, text: `Couldn't update the video on YouTube: ${errorMessage(err)}` });
+    } finally {
+      setUpdatingOnYoutube(false);
     }
   };
 
@@ -247,5 +322,10 @@ export function useUpload({
     metadataNotice,
     handleUpdateMetadata,
     handleCancelUpload,
+    canUpdateOnYoutube,
+    updatingOnYoutube,
+    updateResult,
+    handleUpdateOnYoutube,
+    refreshOnYoutube,
   };
 }

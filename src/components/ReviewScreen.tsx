@@ -246,6 +246,11 @@ export function ReviewScreen({ video, onBack, active = true }: ReviewScreenProps
     metadataNotice,
     handleUpdateMetadata,
     handleCancelUpload,
+    canUpdateOnYoutube,
+    updatingOnYoutube,
+    updateResult,
+    handleUpdateOnYoutube,
+    refreshOnYoutube,
   } = useUpload({
     video,
     title,
@@ -254,6 +259,7 @@ export function ReviewScreen({ video, onBack, active = true }: ReviewScreenProps
     playlistId,
     youtubeDescription,
     keys,
+    renders,
     selectedOption,
     startTime,
     endTime,
@@ -401,6 +407,11 @@ export function ReviewScreen({ video, onBack, active = true }: ReviewScreenProps
         updatingMetadata={updatingMetadata}
         metadataNotice={metadataNotice}
         handleUpdateMetadata={handleUpdateMetadata}
+        canUpdateOnYoutube={canUpdateOnYoutube}
+        updatingOnYoutube={updatingOnYoutube}
+        updateResult={updateResult}
+        handleUpdateOnYoutube={handleUpdateOnYoutube}
+        refreshOnYoutube={refreshOnYoutube}
         canForgetEarlier={canForgetEarlier}
         handleForgetEarlier={handleForgetEarlier}
         trimmedHere={trimmedHere}

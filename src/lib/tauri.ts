@@ -9,6 +9,7 @@ import type {
   UploadPrivacy,
   UploadOutcome,
   UploadWarning,
+  YouTubeUpdate,
   LibraryView,
   StorageView,
   VideoDetail,
@@ -316,6 +317,20 @@ export async function youtubeUpdateMetadata(
   description: string
 ): Promise<void> {
   return invoke("youtube_update_metadata", { videoId, youtubeId, title, description });
+}
+
+/** "Update on YouTube": give one of this video's uploads the review's
+ * thumbnail (resolved as for an upload), title and description, sending
+ * only what differs from what YouTube has. Nothing is uploaded again. */
+export async function youtubeUpdateUpload(
+  videoId: string,
+  youtubeId: string,
+  title: string,
+  description: string,
+  thumbnailSource?: string,
+  renderKey?: string
+): Promise<YouTubeUpdate> {
+  return invoke("youtube_update_upload", { videoId, youtubeId, title, description, thumbnailSource, renderKey });
 }
 
 /** Stop a running upload; uploading again continues where it stopped. */

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { VideoDetail } from "@/lib/types";
 import { renderKey } from "./review/renderKey";
+import { buildYoutubeDescription, SOCIAL_LINKS } from "@/lib/youtube";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
@@ -491,6 +492,122 @@ describe("ReviewScreen", () => {
     expect(calls("retry_thumbnail")).toEqual([["retry_thumbnail", { videoId: "vid1" }]]);
     expect(screen.getByText("The video wasn't added to the playlist.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /set thumbnail again/i })).toBeNull();
+  });
+
+  describe("Update on YouTube", () => {
+    // What the review sends: the title as it is, the description with the
+    // footer, and the first option's current render.
+    const description = buildYoutubeDescription({ description: "", chapters: [], startTime: 0, endTime: 600, footer: SOCIAL_LINKS });
+    const onYoutube = { title: TITLE, description, thumbnail: { source: options[0].id, render_key: currentKey(options[0]) } };
+    const uploaded = (on_youtube?: object) =>
+      video({
+        status: "done",
+        uploads: [{ url: "https://youtube.com/watch?v=abc", uploaded_at: "", file_hash: "h", video_id: "abc", on_youtube }],
+      });
+    const button = () => screen.queryByRole("button", { name: "Update on YouTube" });
+
+    it("is offered only when the review differs from what YouTube has", async () => {
+      render(<ReviewScreen video={uploaded(onYoutube)} onBack={() => {}} />);
+      await screen.findByText("Uploaded to YouTube");
+      expect(button()).toBeNull();
+      fireEvent.change(screen.getByLabelText("Title"), { target: { value: "A New Title" } });
+      expect(button()).toBeTruthy();
+      fireEvent.change(screen.getByLabelText("Title"), { target: { value: TITLE } });
+      expect(button()).toBeNull();
+      // Another option.
+      fireEvent.click(screen.getByRole("button", { name: "Thumbnail option 2" }));
+      expect(button()).toBeTruthy();
+    });
+
+    it("is offered for an upload from before what YouTube has was kept", async () => {
+      render(<ReviewScreen video={uploaded()} onBack={() => {}} />);
+      await screen.findByText("Uploaded to YouTube");
+      expect(button()).toBeTruthy();
+    });
+
+    it("sends the review, says it worked, and goes until something changes", async () => {
+      const newDescription = buildYoutubeDescription({ description: "New words", chapters: [], startTime: 0, endTime: 600, footer: SOCIAL_LINKS });
+      const base = invoke.getMockImplementation()!;
+      invoke.mockImplementation((cmd: string, args?: unknown) =>
+        cmd === "youtube_update_upload"
+          ? Promise.resolve({
+              thumbnail_updated: false,
+              metadata_updated: true,
+              error: null,
+              upload: { url: "u", uploaded_at: "", file_hash: "h", video_id: "abc", on_youtube: { ...onYoutube, description: newDescription } },
+            })
+          : base(cmd, args)
+      );
+      render(<ReviewScreen video={uploaded(onYoutube)} onBack={() => {}} />);
+      await screen.findByText("Uploaded to YouTube");
+      fireEvent.change(screen.getByLabelText("Description"), { target: { value: "New words" } });
+      fireEvent.click(button()!);
+      await screen.findByText("Updated on YouTube.");
+      expect(calls("youtube_update_upload")).toEqual([
+        [
+          "youtube_update_upload",
+          {
+            videoId: "vid1",
+            youtubeId: "abc",
+            title: TITLE,
+            description: newDescription,
+            thumbnailSource: options[0].id,
+            renderKey: currentKey(options[0]),
+          },
+        ],
+      ]);
+      // The review was saved first.
+      const order = invoke.mock.calls.map(([c]) => c).filter((c) => c === "save_review" || c === "youtube_update_upload");
+      expect(order).toContain("save_review");
+      expect(order.indexOf("save_review")).toBeLessThan(order.indexOf("youtube_update_upload"));
+      expect(button()).toBeNull();
+      expect(calls("youtube_upload_video")).toHaveLength(0);
+      fireEvent.change(screen.getByLabelText("Description"), { target: { value: "Other words" } });
+      expect(button()).toBeTruthy();
+      expect(screen.queryByText("Updated on YouTube.")).toBeNull();
+    });
+
+    it("waits for the new thumbnail to be drawn", async () => {
+      render(<ReviewScreen video={uploaded(onYoutube)} onBack={() => {}} />);
+      await screen.findByText("Uploaded to YouTube");
+      fireEvent.change(screen.getByLabelText("Title"), { target: { value: "A New Title" } });
+      expect((button() as HTMLButtonElement).disabled).toBe(true);
+    });
+
+    it("says which part failed, and keeps offering the rest", async () => {
+      const base = invoke.getMockImplementation()!;
+      invoke.mockImplementation((cmd: string, args?: unknown) =>
+        cmd === "youtube_update_upload"
+          ? Promise.resolve({
+              thumbnail_updated: true,
+              metadata_updated: false,
+              error: "The title and description weren't updated. YouTube refused it.",
+              upload: { url: "u", uploaded_at: "", file_hash: "h", video_id: "abc", on_youtube: { title: "Old", description, thumbnail: onYoutube.thumbnail } },
+            })
+          : base(cmd, args)
+      );
+      render(<ReviewScreen video={uploaded({ title: "Old", description })} onBack={() => {}} />);
+      await screen.findByText("Uploaded to YouTube");
+      fireEvent.click(button()!);
+      expect(
+        await screen.findByText(
+          "The thumbnail is updated on YouTube (it can take a few minutes to show). The title and description weren't updated. YouTube refused it."
+        )
+      ).toBeTruthy();
+      expect(button()).toBeTruthy();
+    });
+
+    it("shows a failure", async () => {
+      const base = invoke.getMockImplementation()!;
+      invoke.mockImplementation((cmd: string, args?: unknown) =>
+        cmd === "youtube_update_upload" ? Promise.reject("Sign in to YouTube again in Settings.") : base(cmd, args)
+      );
+      render(<ReviewScreen video={uploaded()} onBack={() => {}} />);
+      await screen.findByText("Uploaded to YouTube");
+      fireEvent.click(button()!);
+      expect(await screen.findByText("Couldn't update the video on YouTube: Sign in to YouTube again in Settings.")).toBeTruthy();
+      expect(button()).toBeTruthy();
+    });
   });
 
   it("offers to update an earlier finished upload's title, or to upload a new copy after confirming", async () => {

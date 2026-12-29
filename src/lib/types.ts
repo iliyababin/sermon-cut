@@ -56,6 +56,31 @@ export interface UploadRecord {
   video_id?: string | null;
   /** What didn't work after the upload. */
   warnings?: UploadWarning[];
+  /** What YouTube has, as Sermon Cut last set it; missing (or a missing
+   * part) is unknown, e.g. an upload from an older version. */
+  on_youtube?: OnYouTube;
+}
+
+export interface OnYouTube {
+  title?: string | null;
+  description?: string | null;
+  thumbnail?: SentThumbnail | null;
+}
+
+/** A thumbnail option sent to YouTube, by its id (source file name), and
+ * the key of the render sent (null: the plain image). */
+export interface SentThumbnail {
+  source: string;
+  render_key?: string | null;
+}
+
+/** What "Update on YouTube" did. `error`: the part that failed when the
+ * other part worked. */
+export interface YouTubeUpdate {
+  thumbnail_updated: boolean;
+  metadata_updated: boolean;
+  error: string | null;
+  upload: UploadRecord | null;
 }
 
 export interface UploadWarning {

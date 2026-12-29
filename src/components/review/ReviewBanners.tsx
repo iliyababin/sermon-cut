@@ -1,5 +1,5 @@
 import type { Dispatch, RefObject } from "react";
-import { AlertCircle, AlertTriangle, CheckCircle, ExternalLink } from "lucide-react";
+import { AlertCircle, AlertTriangle, CheckCircle, ExternalLink, Loader2, RefreshCw } from "lucide-react";
 import { open as openUrl } from "@tauri-apps/plugin-shell";
 import { isStuckCommit, revealCommitBackup } from "@/lib/tauri";
 import type { VideoDetail } from "@/lib/types";
@@ -16,6 +16,13 @@ interface ReviewBannersProps {
   updatingMetadata: boolean;
   metadataNotice: string | null;
   handleUpdateMetadata: () => void;
+  /** The review differs from what the uploaded video has on YouTube. */
+  canUpdateOnYoutube: boolean;
+  updatingOnYoutube: boolean;
+  updateResult: { ok: boolean; text: string } | null;
+  handleUpdateOnYoutube: () => void;
+  /** Read again what the video has on YouTube (a thumbnail was set again). */
+  refreshOnYoutube: (youtubeId: string) => void;
   canForgetEarlier: boolean;
   handleForgetEarlier: () => void;
   trimmedHere: boolean;
@@ -41,6 +48,11 @@ export function ReviewBanners({
   updatingMetadata,
   metadataNotice,
   handleUpdateMetadata,
+  canUpdateOnYoutube,
+  updatingOnYoutube,
+  updateResult,
+  handleUpdateOnYoutube,
+  refreshOnYoutube,
   canForgetEarlier,
   handleForgetEarlier,
   trimmedHere,
@@ -77,10 +89,22 @@ export function ReviewBanners({
               </div>
             </div>
             <div className="flex items-center gap-2">
+              {(canUpdateOnYoutube || updatingOnYoutube) && (
+                <button
+                  onClick={handleUpdateOnYoutube}
+                  disabled={updatingOnYoutube || !uploadReady}
+                  title="Give the video on YouTube this thumbnail, title and description (it isn't uploaded again)"
+                  className="flex items-center gap-2 px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                >
+                  {updatingOnYoutube ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                  {updatingOnYoutube ? "Updating…" : "Update on YouTube"}
+                </button>
+              )}
               {!phase.earlier && (
                 <button
                   onClick={() => dispatch({ type: "uploadAgain" })}
-                  className="px-4 py-2 bg-secondary text-secondary-foreground rounded-lg hover:bg-secondary/80 transition-colors"
+                  disabled={updatingOnYoutube}
+                  className="px-4 py-2 bg-secondary text-secondary-foreground rounded-lg hover:bg-secondary/80 disabled:opacity-50 transition-colors"
                 >
                   Upload Again
                 </button>
@@ -128,6 +152,14 @@ export function ReviewBanners({
               </div>
             </div>
           )}
+          {updateResult && (
+            <p
+              role={updateResult.ok ? "status" : "alert"}
+              className={`mt-3 text-sm ${updateResult.ok ? "text-green-900 dark:text-green-300" : "text-destructive"}`}
+            >
+              {updateResult.text}
+            </p>
+          )}
           {metadataNotice && (
             <p role="status" className="mt-3 text-sm text-green-900 dark:text-green-300">
               {metadataNotice}
@@ -138,7 +170,10 @@ export function ReviewBanners({
               <UploadWarnings
                 videoId={video.id}
                 warnings={phase.warnings}
-                onChange={(warnings) => dispatch({ type: "warnings", warnings })}
+                onChange={(warnings) => {
+                  dispatch({ type: "warnings", warnings });
+                  if (phase.youtubeId) refreshOnYoutube(phase.youtubeId);
+                }}
               />
             </div>
           )}

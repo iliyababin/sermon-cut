@@ -5,8 +5,10 @@ anywhere. app.py imports these and the Modal image ships this file.
 """
 
 import json
+import math
 import re
 import traceback
+from difflib import SequenceMatcher
 
 
 def format_timestamp(seconds) -> str:
@@ -37,6 +39,93 @@ def format_transcript(segments) -> str:
             lines.append(f"[{format_timestamp(at)}] [… about {round(quiet[at] / 60) or 1} min "
                          "with little or no speech, probably music …]\n")
     return "".join(lines)
+
+
+# A time line in the numbered transcript this often, so the model can judge
+# how long each talk runs without copying times.
+TIME_MARK_SECONDS = 5 * 60
+
+
+def format_numbered_transcript(segments) -> str:
+    """The transcript for finding the sermon: one `L<n> | text` line per
+    segment (n is its index), the music markers, and a `— 0:35 —` line
+    every five minutes. No time on the lines themselves: the model answers
+    with line numbers, and the times come from the segments (models copied
+    timestamps wrong; see `resolve_lines`)."""
+    quiet = dict(quiet_stretches(segments))
+    lines, next_mark = [], 0
+    for i, s in enumerate(segments):
+        while s["start"] >= next_mark:
+            lines.append(f"— {format_timestamp(next_mark)[:-3]} —\n")
+            next_mark += TIME_MARK_SECONDS
+        lines.append(f"L{i} | {s['text'].strip()}\n")
+        at = s["start"] + len(s["text"].split()) / WORDS_PER_SECOND
+        if at in quiet:
+            lines.append(f"[… about {round(quiet[at] / 60) or 1} min with little or no speech, probably music …]\n")
+    return "".join(lines)
+
+
+def _words(text: str):
+    return re.findall(r"[0-9a-zа-яё']+", str(text).lower())
+
+
+# How far from the model's line its quote is looked for, in lines, and how
+# much of the quote must match there.
+QUOTE_RADIUS = 20
+QUOTE_MIN_MATCH = 0.8
+
+
+def locate_quote(segments, quote, near: int, which: str):
+    """The line where `quote` starts (`which` "start") or ends ("end"),
+    searched within QUOTE_RADIUS lines of `near` (the model's line), or
+    None when it isn't there well enough. Of several matches (a closing
+    "amen, amen" repeats), the one nearest `near`. Words are compared
+    without case or punctuation, and the quote may run across lines."""
+    q = _words(quote or "")
+    if len(q) < 2 or not segments:
+        return None
+    lo, hi = max(0, near - QUOTE_RADIUS), min(len(segments), near + QUOTE_RADIUS + 1)
+    words, owners = [], []
+    for i in range(lo, hi):
+        for w in _words(segments[i]["text"]):
+            words.append(w)
+            owners.append(i)
+    best = None
+    for k in range(len(words)):
+        blocks = [b for b in SequenceMatcher(None, q, words[k:k + len(q) + 2], autojunk=False).get_matching_blocks() if b.size]
+        if not blocks or blocks[0].b != 0:
+            continue
+        score = sum(b.size for b in blocks) / len(q)
+        line = owners[k] if which == "start" else owners[k + blocks[-1].b + blocks[-1].size - 1]
+        key = (score, -abs(line - near))
+        if best is None or key > best[0]:
+            best = (key, line)
+    return best[1] if best and best[0][0] >= QUOTE_MIN_MATCH else None
+
+
+def resolve_lines(found: dict, segments) -> dict:
+    """A find answer with the sermon's times filled in from its lines: the
+    start of its first line and the end of its last, each line checked
+    against its quote (and moved to where the quote is, nearby). Without
+    usable lines, the times stay unset and `find_problem` says so."""
+    if found.get("sermon_found") is False or not segments:
+        return found
+    out = dict(found)
+    for which in ("start", "end"):
+        line = found.get(f"{which}_line")
+        if isinstance(line, bool) or not isinstance(line, int) or not 0 <= line < len(segments):
+            out[f"sermon_{which}"] = None
+            continue
+        quoted = locate_quote(segments, found.get(f"{which}_quote"), line, which)
+        if quoted is not None and quoted != line:
+            print(f"[INFO] The {which} quote is on line {quoted}, not {line}; using {quoted}")
+            line = quoted
+        elif quoted is None:
+            print(f"[WARN] The {which} quote isn't near line {line}; using the line")
+        out[f"{which}_line"] = line
+        seconds = segments[line]["start"] if which == "start" else math.ceil(segments[line]["end"])
+        out[f"sermon_{which}"] = format_timestamp(seconds)
+    return out
 
 
 def parse_time_to_seconds(time_str):
@@ -208,13 +297,15 @@ FIND_SCHEMA = {
             "type": "object",
             "properties": {
                 "sermon_found": {"type": "boolean"},
-                "sermon_start": _nullable("string"),
-                "sermon_end": _nullable("string"),
+                "start_line": _nullable("integer"),
+                "start_quote": _nullable("string"),
+                "end_line": _nullable("integer"),
+                "end_quote": _nullable("string"),
                 "preacher": _nullable("string"),
                 "reason": {"type": "string"},
             },
             # Strict mode wants every property listed; absent values are null.
-            "required": ["sermon_found", "sermon_start", "sermon_end", "preacher", "reason"],
+            "required": ["sermon_found", "start_line", "start_quote", "end_line", "end_quote", "preacher", "reason"],
             "additionalProperties": False,
         },
     },
@@ -362,10 +453,11 @@ def analyze_in_two_steps(segments, plan_context, ask, find_template, write_templ
     write keeps the cut: title, description and chapters are then null."""
     duration = segments[-1]["end"] if segments else 0
     find_prompt = build_prompt(find_template, FIND_PLAN_SECTION, plan_context,
-                               transcript=format_transcript(segments))
+                               transcript=format_numbered_transcript(segments))
     found, find_model = first_usable(ask, find_models, find_prompt, FIND_SCHEMA,
-                                     lambda a: find_problem(a, duration), "find")
-    print(f"[INFO] Found the sermon with {find_model}")
+                                     lambda a: find_problem(resolve_lines(a, segments), duration), "find")
+    found = resolve_lines(found, segments)
+    print(f"[INFO] Found the sermon with {find_model}: lines {found.get('start_line')}–{found.get('end_line')}")
     if found.get("sermon_found") is False:
         return found
 

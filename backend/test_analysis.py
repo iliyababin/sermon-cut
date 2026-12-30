@@ -21,6 +21,9 @@ from analysis import (  # noqa: E402
     analyze_in_two_steps,
     build_prompt,
     build_response,
+    format_numbered_transcript,
+    locate_quote,
+    resolve_lines,
     chapters_within,
     end_before_music,
     find_problem,
@@ -214,7 +217,7 @@ PLAN = 'Youth Service, Tuesday December 22 2026, 7:30 PM\n- Main Sermon | Peter 
 
 def service(minutes=100):
     """A transcript with one segment a minute."""
-    return [{"start": m * 60.0, "end": m * 60.0 + 59, "text": f" line {m}"} for m in range(minutes)]
+    return [{"start": m * 60.0, "end": m * 60.0 + 60, "text": f" line {m}"} for m in range(minutes)]
 
 
 class FakeModels:
@@ -236,8 +239,11 @@ class FakeModels:
         return dict(answer)
 
 
-FOUND = {"sermon_found": True, "sermon_start": "1:00:00", "sermon_end": "1:30:00",
+# Lines 60-89 of `service()`: 1:00:00-1:30:00.
+FOUND = {"sermon_found": True, "start_line": 60, "start_quote": "line 60", "end_line": 89, "end_quote": "line 89",
          "preacher": "Peter Sample", "reason": "the Main Sermon"}
+# FOUND with its times, as find_problem sees it.
+RESOLVED = {**FOUND, "sermon_start": "1:00:00", "sermon_end": "1:30:00"}
 WRITTEN = {"title": " The Light That Came ", "description": " Why? Because. Amen. ",
            "chapters": [["1:00:00", "Intro"], ["30:00", "too early"], ["1:10:00", "Main"], ["1:45:00", "too late"]]}
 
@@ -312,10 +318,11 @@ class TwoStepTests(unittest.TestCase):
 
     def test_a_bad_find_answer_goes_to_the_next_model(self):
         bad = [
-            {**FOUND, "sermon_end": "50:00"},                      # ends before it starts
-            {**FOUND, "sermon_end": "1:02:00"},                    # two minutes long
-            {**FOUND, "sermon_end": "3:00:00"},                    # after the recording
-            {**FOUND, "sermon_start": None},
+            {**FOUND, "end_line": 50, "end_quote": "line 50"},     # ends before it starts
+            {**FOUND, "end_line": 61, "end_quote": "line 61"},     # two minutes long
+            {**FOUND, "end_line": 180, "end_quote": None},         # past the recording
+            {**FOUND, "start_line": None},
+            {**FOUND, "start_line": "60"},                         # not a line number
             ValueError("Analysis model returned no content"),
         ]
         for answer in bad:
@@ -338,7 +345,7 @@ class TwoStepTests(unittest.TestCase):
 
     def test_no_usable_find_answer_fails_the_analysis(self):
         def boom():
-            self.run_steps({("fast", "find"): {**FOUND, "sermon_end": None}, ("strong", "find"): RuntimeError("502")})
+            self.run_steps({("fast", "find"): {**FOUND, "end_line": None}, ("strong", "find"): RuntimeError("502")})
         with self.assertRaisesRegex(ValueError, "No usable find answer: RuntimeError: 502"):
             boom()
 
@@ -364,7 +371,7 @@ class TwoStepTests(unittest.TestCase):
     def test_times_copied_with_brackets_are_read(self):
         self.assertEqual(parse_time_to_seconds("[58:10]"), 3490)
         self.assertEqual(parse_time_to_seconds(" [1:26:02] "), 5162)
-        self.assertIsNone(find_problem({**FOUND, "sermon_start": "[1:00:00]", "sermon_end": "[1:30:00]"}, 6000))
+        self.assertIsNone(find_problem({**RESOLVED, "sermon_start": "[1:00:00]", "sermon_end": "[1:30:00]"}, 6000))
         self.assertEqual(chapters_within([["[1:00:00]", "Intro"]], 3600, 5400), [["[1:00:00]", "Intro"]])
 
     def test_the_cut_ends_at_music_late_in_the_sermon(self):
@@ -386,14 +393,62 @@ class TwoStepTests(unittest.TestCase):
             [{"start": m * 60.0 + 50, "end": m * 60.0 + 59, "text": f" line {m}"} for m in range(85, 100)]
         self.assertEqual(end_before_music(segs, 3600, 5400), 5400)  # under a minute
 
+    def test_the_numbered_transcript_has_lines_markers_and_the_time_every_five_minutes(self):
+        segs = [{"start": 0.0, "end": 4.0, "text": " Good evening"},
+                {"start": 4.0, "end": 8.0, "text": " Heavenly Father"},
+                {"start": 190.0, "end": 194.0, "text": " Amen"},
+                {"start": 300.0, "end": 305.0, "text": " Let's open our Bibles"}]
+        self.assertEqual(format_numbered_transcript(segs).splitlines(), [
+            "— 0:00 —",
+            "L0 | Good evening",
+            "L1 | Heavenly Father",
+            "[… about 3 min with little or no speech, probably music …]",
+            "L2 | Amen",
+            "[… about 2 min with little or no speech, probably music …]",
+            "— 0:05 —",
+            "L3 | Let's open our Bibles",
+        ])
+        self.assertNotIn("0:03:10", format_numbered_transcript(segs))
+
+    def test_the_times_come_from_the_lines_the_quotes_point_to(self):
+        segs = [{"start": i * 8.0, "end": i * 8.0 + 8, "text": t} for i, t in enumerate([
+            " teaching teaching teaching", " and that is the message", " let's pray lord heavenly father",
+            " we thank you my god", " for we give you all the glory", " all the praise and all the honor",
+            " and everyone said amen amen", " you may be seated good evening", " needs and thanksgivings"])]
+        found = {"sermon_found": True, "start_line": 0, "start_quote": "teaching teaching teaching",
+                 "end_line": 3, "end_quote": "And everyone said, Amen. Amen.", "preacher": None, "reason": "x"}
+        # The model's end line is three lines early (the 2-minute slip, in
+        # lines); its quote is on line 6, which ends at 56 s.
+        r = quietly(resolve_lines, found, segs)
+        self.assertEqual((r["start_line"], r["end_line"]), (0, 6))
+        self.assertEqual((r["sermon_start"], r["sermon_end"]), ("0:00:00", "0:00:56"))
+        # A quote that isn't there keeps the model's line.
+        r = quietly(resolve_lines, {**found, "end_quote": "something nobody said here"}, segs)
+        self.assertEqual((r["end_line"], r["sermon_end"]), (3, "0:00:32"))
+        # Too far away to be the same moment: kept too.
+        far = segs + [{"start": 100.0 + i, "end": 101.0 + i, "text": " filler words"} for i in range(60)]
+        self.assertIsNone(locate_quote(far, "and everyone said amen amen", 50, "end"))
+        # Out of range or not a number: no time.
+        for bad in [99, -1, "3", True, None]:
+            self.assertIsNone(quietly(resolve_lines, {**found, "end_line": bad}, segs)["sermon_end"], bad)
+
+    def test_a_repeated_quote_is_taken_nearest_the_models_line(self):
+        segs = [{"start": i * 5.0, "end": i * 5.0 + 5, "text": " amen amen"} for i in range(30)]
+        self.assertEqual(locate_quote(segs, "amen amen", 17, "end"), 17)
+        self.assertEqual(locate_quote(segs, "Amen, amen!", 3, "start"), 3)
+        # A quote running across two lines ends on the second.
+        segs = [{"start": 0.0, "end": 5, "text": " in the name of the"}, {"start": 5.0, "end": 9, "text": " father son and spirit amen"}]
+        self.assertEqual(locate_quote(segs, "in the name of the father son and spirit amen", 0, "end"), 1)
+        self.assertEqual(locate_quote(segs, "in the name of the father son", 1, "start"), 0)
+
     def test_find_problems(self):
-        self.assertIsNone(find_problem(FOUND, 6000))
+        self.assertIsNone(find_problem(RESOLVED, 6000))
         self.assertIsNone(find_problem({"sermon_found": False}, 6000))
-        self.assertIn("only", find_problem({**FOUND, "sermon_end": "1:04:59"}, 6000))
-        self.assertIsNone(find_problem({**FOUND, "sermon_end": "1:05:00"}, 6000))
+        self.assertIn("only", find_problem({**RESOLVED, "sermon_end": "1:04:59"}, 6000))
+        self.assertIsNone(find_problem({**RESOLVED, "sermon_end": "1:05:00"}, 6000))
         self.assertEqual(MIN_SERMON_SECONDS, 300)
         # A minute past the last segment is fine (the end of its speech).
-        self.assertIsNone(find_problem({**FOUND, "sermon_end": "1:40:59"}, 6000))
+        self.assertIsNone(find_problem({**RESOLVED, "sermon_end": "1:40:59"}, 6000))
 
     def test_chapters_outside_the_sermon_are_dropped(self):
         self.assertEqual(chapters_within([["59:40", "a"], ["59:20", "b"], ["1:29:59", "c"], ["1:30:00", "d"], "x", ["?", "e"]], 3600, 5400),

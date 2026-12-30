@@ -125,10 +125,15 @@ The sermon:
   probably music …]"). Anything after that break is never part of the sermon, even if it sounds
   like the same prayer going on: it is another person's prayer, the blessing, or announcements
 
+The transcript has one numbered line per stretch of speech ("L123 | ..."), and a "— 0:35 —" line
+every five minutes to show the time.
+
 Return JSON:
-- sermon_found: true, sermon_start and sermon_end as ABSOLUTE TRANSCRIPT TIMESTAMPS as H:MM:SS without brackets (e.g. "0:58:10", "1:26:02"):
-  the exact timestamps of the transcript lines where it starts and where it ends (e.g. the line with the
-  prayer's last "Amen"), never a rounded time,
+- sermon_found: true,
+  start_line: the number of the line where the sermon starts, and start_quote: that line's first
+  6-10 words, copied exactly as written there;
+  end_line: the number of the LAST line of the sermon (e.g. the one with the closing prayer's last
+  "Amen"), and end_quote: that line's last 6-10 words, copied exactly as written there;
   preacher: the main sermon's speaker (full name from the plan when there is one, spelled as there,
   else as said in the transcript, else null), reason: one or two sentences on why this talk
 - If there is NO sermon: sermon_found false, the rest null, and reason says why

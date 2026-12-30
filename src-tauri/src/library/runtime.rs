@@ -310,7 +310,8 @@ impl Inner {
     }
 
     /// Videos auto-process should queue: new, first seen at or after
-    /// `since`, never auto-queued before, and ready to process.
+    /// `since`, never auto-queued before, not downloaded (the download says
+    /// whether to process it), and ready to process.
     fn auto_process_candidates(&self, since: i64) -> Vec<String> {
         self.manifest
             .entries
@@ -319,6 +320,8 @@ impl Inner {
                 e.status == EntryStatus::New
                     && !e.hidden
                     && !e.auto_queued
+                    // A download is processed when its download asks for it.
+                    && e.source_url.is_none()
                     && e.first_seen >= since
                     && e.duration.is_none_or(|d| d <= MAX_TRANSCRIBE_SECS)
                     && self.present(&e.id)
@@ -1453,6 +1456,13 @@ mod tests {
 
         // Cancelled, it isn't queued again by itself.
         lib.cancel(&new).unwrap();
+        assert!(lib.auto_process(since).await.is_empty());
+
+        // A download is processed only when its download asks for it.
+        std::fs::write(root.join("downloaded.mp4"), b"from youtube").unwrap();
+        lib.inner().apply_scan(&[seen(&root, "a.mp4"), seen(&root, "backlog.mp4"), seen(&root, "sunday.mp4"), seen(&root, "downloaded.mp4")]);
+        lib.inner().manifest.entries.iter_mut().find(|e| e.file_name == "downloaded.mp4").unwrap().source_url =
+            Some("https://www.youtube.com/watch?v=PqvSG4Q7wA8".into());
         assert!(lib.auto_process(since).await.is_empty());
     }
 

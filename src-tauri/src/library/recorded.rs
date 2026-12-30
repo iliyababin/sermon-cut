@@ -5,6 +5,9 @@
 //!    computer's local time;
 //! 2. the container's `creation_time` tag (UTC), as ffprobe reads it;
 //! 3. the file's modification time (when the recording ended, at worst).
+//!
+//! A video downloaded from YouTube gets YouTube's time instead (see
+//! `from_youtube`): its file was made by the download.
 
 use chrono::{DateTime, FixedOffset, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
@@ -19,6 +22,18 @@ pub enum RecordedFrom {
     FileName,
     Metadata,
     Modified,
+    /// A downloaded video's: when its YouTube livestream started (or the
+    /// video was published), as yt-dlp reports it.
+    #[serde(rename = "youtube")]
+    YouTube,
+}
+
+/// When a downloaded video was recorded, from yt-dlp's details: the
+/// livestream's start (`release_timestamp`), else when it was published
+/// (`timestamp`), in this computer's time zone.
+pub fn from_youtube(release_timestamp: Option<i64>, timestamp: Option<i64>) -> Option<DateTime<FixedOffset>> {
+    let secs = release_timestamp.or(timestamp).filter(|s| *s > 0)?;
+    Some(DateTime::from_timestamp(secs, 0)?.with_timezone(&Local).fixed_offset())
 }
 
 /// A date and time in a file name: `2026-12-22 19-31-05` (OBS's default),
@@ -226,5 +241,16 @@ pub(crate) mod tests {
         let (t, from) = find(&path, 1, true).unwrap();
         assert_eq!(from, RecordedFrom::Metadata);
         assert_eq!(t.with_timezone(&Utc).naive_utc(), at(2026, 12, 23, 3, 31, 5));
+    }
+
+    #[test]
+    fn a_download_is_recorded_when_its_livestream_started() {
+        // Dec 23 03:31:05 UTC: the Tuesday 7:31 pm service in Tacoma.
+        let t = from_youtube(Some(1_798_515_065), Some(1_798_530_000)).unwrap();
+        assert_eq!(t.timestamp(), 1_798_515_065);
+        assert_eq!(from_youtube(None, Some(1_798_530_000)).unwrap().timestamp(), 1_798_530_000);
+        assert_eq!(from_youtube(None, None), None);
+        assert_eq!(from_youtube(Some(0), None), None);
+        assert_eq!(serde_json::to_string(&RecordedFrom::YouTube).unwrap(), "\"youtube\"");
     }
 }

@@ -75,6 +75,12 @@ impl Library {
             entry.source_url = Some(info.url.clone());
             entry.youtube_id = Some(info.id.clone());
             entry.channel = info.channel.clone();
+            // The file's own time is when it was downloaded; YouTube knows
+            // when it was recorded, which matching it to its plan needs.
+            if let Some(at) = &info.recorded_at {
+                entry.recorded_at = Some(at.clone());
+                entry.recorded_from = Some(crate::library::recorded::RecordedFrom::YouTube);
+            }
             let id = entry.id.clone();
             g.last.present.insert(id.clone());
             g.manifest.entries.push(entry);

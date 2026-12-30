@@ -12,6 +12,10 @@ pub struct VideoInfo {
     pub duration: Option<f64>,
     pub channel: Option<String>,
     pub upload_date: Option<String>,
+    /// When the video was recorded: its livestream's start, else when it
+    /// was published (see `library::recorded::from_youtube`).
+    #[serde(default)]
+    pub recorded_at: Option<String>,
     pub file_path: Option<String>,
     pub audio_path: Option<String>,
     pub thumbnail_path: Option<String>,

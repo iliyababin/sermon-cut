@@ -23,6 +23,10 @@ struct YtDlpInfo {
     duration: Option<f64>,
     channel: Option<String>,
     upload_date: Option<String>,
+    /// A livestream's actual start, in seconds since the epoch.
+    release_timestamp: Option<i64>,
+    /// When the video was published, in seconds since the epoch.
+    timestamp: Option<i64>,
     webpage_url: String,
 }
 
@@ -82,6 +86,7 @@ pub async fn get_video_info(url: &str) -> Result<VideoInfo, String> {
         duration: info.duration,
         channel: info.channel,
         upload_date: info.upload_date,
+        recorded_at: crate::library::recorded::from_youtube(info.release_timestamp, info.timestamp).map(|t| t.to_rfc3339()),
         file_path: None,
         audio_path: None,
         thumbnail_path: None,
